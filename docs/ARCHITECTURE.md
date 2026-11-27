@@ -5,20 +5,36 @@ This document explains the current data flow, interfaces, and limits.
 
 ## User interface
 
-Streamlit submits events to the local Inngest server and polls for the result.
-Uploads are saved atomically under `data/uploads/<content-hash>/`; submitting the
-same contents and filename reuses that source path. Changed contents get a new
-path. Saved files remain on disk until manually removed.
+`streamlit_app.py` is **Simi**, a chat for advisors over guidance that is already
+indexed. There is no upload in the app. An admin indexes files with
+`uv run python -m scripts.index_guidance <files>`, which sends one
+`rag/ingest_document` event per file (paths must be under `data/`), waits for each
+run and prints its chunk count.
 
-Results stay in browser session state across widget reruns. Refreshing or closing
-the browser can lose tracked results; Inngest retains the events and runs.
-Polling runs every two seconds, uses a five-second request timeout, and pauses
-after two minutes or a connection error. **Check this run again** resumes polling
-the same event. It does not cancel or resubmit the workflow.
+Each advisor message sends `rag/answer_documents` with the question, a passage limit
+(20 when `RAG_PRIMARY_DOCUMENT_SHA256` is set, otherwise 5) and up to six earlier
+turns. Only exchanges that produced an answer are sent as history; a failed turn is
+never sent. Chats live in `st.session_state` (`chats`, `active_chat`) for the browser
+session only. **New chat** reopens an empty chat, and the sidebar lists earlier chats
+so the advisor can switch back. Refreshing the page clears them; Inngest still
+retains the events and runs.
 
-Streamlit and FastAPI must share the project filesystem. Streamlit does not open
-Qdrant directly. The upload form accepts PDF/DOCX up to 20 MiB, with validation in
-both the file picker and save helper.
+A reply shows the answer text, a "Searched for" line when the question was rewritten,
+the fixed no-account-action note, and a **Sources** expander listing the passages the
+answer cited (a toggle reveals the uncited retrieved passages). Document and answer
+text is rendered as plain text. While a reply is pending the chat input is disabled.
+Polling runs every two seconds in a fragment, uses a five-second request timeout, and
+pauses after two minutes or a connection error. **Check again** resumes the same
+event; **Ask again** (after a failed send or run) sends a new event.
+
+`workflow_client.py` holds the shared transport: `send_event`, `fetch_run` (with its
+fallback to authoritative run details, because Inngest 1.49.0 event summaries can
+report completion without output) and `run_output`. Streamlit and FastAPI must share
+the project filesystem. Streamlit does not open Qdrant directly.
+
+The theme is `.streamlit/config.toml`: colours and fonts from the public
+SimpleOnline Healthcare site, with EB Garamond standing in for the licensed Quincy CF
+headings. The logo is loaded from that site's CDN at runtime.
 
 ## Qdrant storage
 
@@ -189,17 +205,27 @@ retrieves passages only; use the separate answer workflow for written answers.
 
 ## Generating written answers
 
-The Streamlit **Ask** button sends `rag/answer_documents`. To test it directly,
+The Simi chat sends `rag/answer_documents`. To test it directly,
 invoke **RAG: Answer Documents** in Inngest with:
 
 ```json
-{"question": "Which formats can Docling export to?", "top_k": 3}
+{"question": "Which formats can Docling export to?", "top_k": 3, "history": []}
 ```
 
-Its steps are `validate-query` → `embed-query` → `search-qdrant` → `generate-answer`.
+`history` is optional: up to six `{"role": "advisor" | "simi", "text": "..."}` turns,
+oldest first. Its steps are `validate-query` → `rewrite-question` → `embed-query` →
+`search-qdrant` → `generate-answer`. With no history, `rewrite-question` makes no
+model call. With history, a small model (`OPENAI_REWRITE_MODEL`, default
+`gpt-5.4-mini`) turns the latest message into one standalone question; unusable
+output falls back to the advisor's own wording. That question is what gets embedded,
+searched and answered, and it is returned as `search_question`. Earlier answers only
+shape the search wording; they are never given to the answer model as evidence.
+The query-only workflow keeps its original three steps.
+
 It shares retrieval helpers with the search-only workflow. Generation has its
 own retry boundary, so a failed generation attempt reuses completed retrieval
-steps. The result contains `answer`, `sources`, `num_contexts`, and `hits`.
+steps. The result contains `answer`, `sources`, `num_contexts`, `hits` and
+`search_question`.
 Citation `[1]` refers to the first returned hit and `[2]` to the second.
 `sources` lists the unique sources supplied as context, not necessarily only
 those the model cited. The UI keeps earlier search-only session results readable.

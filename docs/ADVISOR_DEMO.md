@@ -1,8 +1,9 @@
 # Advisor Answer Desk local demo
 
 This is a fictional process-guidance demonstration, not approved business policy.
-It uses the existing upload, ingestion, retrieval, and answer workflows. Every
-question stands alone; the app has no account access and performs no account actions.
+It uses the existing indexing, retrieval, and answer workflows through the Simi chat. Every
+question is answered from fresh passages (follow-ups are rewritten into standalone
+questions first); the app has no account access and performs no account actions.
 A fixed note beneath every answer states that no account has been checked or changed
 and no refund approved, and that eligibility requires an authorised account check.
 This capability statement is rendered by the app rather than left to model wording.
@@ -12,7 +13,7 @@ This capability statement is rendered by the app rather than left to model wordi
 1. Run `uv run python scripts/create_advisor_demo.py`. This creates five labelled
    Word files under ignored `data/advisor-demo/documents/`. Existing files are left
    unchanged. The source passages and six acceptance cases are in
-   `examples/advisor-demo-cases.json`; the JSON itself is not an upload format.
+   `examples/advisor-demo-cases.json`; the JSON itself is not an indexable document.
 2. Stop the backend before choosing a **new, unused** local database directory.
    Leave the previous database intact. For the first rehearsal, start it with:
 
@@ -31,7 +32,9 @@ This capability statement is rendered by the app rather than left to model wordi
      uv run streamlit run streamlit_app.py --server.address 127.0.0.1 --server.port 8501
    ```
 
-4. Upload each of the five generated `.docx` files. Record every successful run;
+4. Index the five generated `.docx` files with
+   `uv run python -m scripts.index_guidance data/advisor-demo/documents/*.docx`. Record
+   every successful run;
    each should report one indexed chunk. Do not ask demonstration questions while
    any selected document is unindexed, failed, or still running. A failed ingestion
    can leave partial data. The success of one document is not corpus readiness.
@@ -45,14 +48,14 @@ This capability statement is rendered by the app rather than left to model wordi
    five source paths and `document_sha256` values against the checklist. The
    visible label is presenter-supplied, not automatic database verification.
 
-Do not upload additional documents during the presentation. On any corpus change,
+Do not index additional documents during the presentation. On any corpus change,
 stop the backend, select a fresh database, restart, fully ingest the selected set,
 update the label/checklist, and reload Streamlit to clear saved answers. Keep
 fictional tests, old guidance, and generated FAQ drafts out of a real-guidance set.
 
 ## Rehearse the six scenarios
 
-Keep **Maximum passages = 5** so both deliberately conflicting documents are
+The chat retrieves **five passages** (twenty when a primary document is configured), so both deliberately conflicting documents are
 available. This corpus contains only five chunks: retrieving all of them proves
 the small demo wiring, not retrieval recall over a larger knowledge base.
 

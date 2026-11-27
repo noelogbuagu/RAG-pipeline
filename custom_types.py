@@ -72,6 +72,19 @@ class RAGSearchRequest(pydantic.BaseModel):
     top_k: int = pydantic.Field(default=5, strict=True, ge=1, le=20)
 
 
+class ChatTurn(pydantic.BaseModel):
+    """One earlier chat message, used only to make a follow-up searchable."""
+
+    role: Literal["advisor", "simi"]
+    text: str = pydantic.Field(strict=True, min_length=1, max_length=4000)
+
+
+class RAGAnswerRequest(RAGSearchRequest):
+    """A chat question plus a bounded window of earlier turns, oldest first."""
+
+    history: list[ChatTurn] = pydantic.Field(default_factory=list, max_length=6)
+
+
 class RAGSearchResult(pydantic.BaseModel):
     """Ranked hits retaining their full payloads for per-chunk citations."""
 
@@ -106,3 +119,5 @@ class RAGQueryResult(pydantic.BaseModel):
     sources: list[str]
     num_contexts: int = pydantic.Field(ge=0)
     hits: list[ScoredPoint]
+    # Standalone wording used for retrieval and generation when a follow-up was rewritten.
+    search_question: str | None = None

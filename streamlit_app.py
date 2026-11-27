@@ -1,397 +1,370 @@
-"""Local PDF/Word upload and retrieval UI; FastAPI owns the Qdrant connection."""
+"""Simi: an advisor chat over pre-indexed guidance; FastAPI owns the Qdrant connection."""
 
-import hashlib
-import json
 import os
 import re
-import tempfile
 import time
+import uuid
 from pathlib import Path
-from urllib.error import URLError
-from urllib.parse import quote
-from urllib.request import urlopen
 
-import inngest
 import streamlit as st
 from dotenv import load_dotenv
 
-from custom_types import (
-    RAGIngestResult,
-    RAGQueryResult,
-    RAGSearchRequest,
-    RAGSearchResult,
-)
+from custom_types import ChatTurn, RAGAnswerRequest, RAGQueryResult, RAGSearchResult
+from workflow_client import dev_server_url, fetch_run, run_output, send_event
 
 PROJECT_DIR = Path(__file__).resolve().parent
 load_dotenv(PROJECT_DIR / ".env")
-UPLOAD_DIR = PROJECT_DIR / "data" / "uploads"
-MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 POLL_TIMEOUT_SECONDS = 120
+HISTORY_TURNS = 6
+TITLE_CHARACTERS = 48
+LOGO_BASE = "https://cdn.prod.website-files.com/6201fc98dd25fefcb19294c6/"
+SIDEBAR_LOGO = LOGO_BASE + "625e248d8c33c00b225d3995_Style%3DAlternate%202.svg"
+HEADER_LOGO = LOGO_BASE + "625e158b30a70f7f1caafbe8_Style%3DMain.svg"
+SIMI_AVATAR = ":material/support_agent:"
+ADVISOR_AVATAR = ":material/person:"
+NO_ACTION_NOTE = (
+    "Simi has not checked or changed an account or approved a refund. "
+    "Individual eligibility requires an authorised account check against the applicable criteria."
+)
+SUGGESTIONS = {
+    ":material/event_repeat: Delay a next order": (
+        "How can someone delay their next order, and what happens to later dates?"
+    ),
+    ":material/cancel: Cancellation conditions": (
+        "What conditions apply when someone wants to cancel?"
+    ),
+    ":material/help: What needs clarifying?": (
+        "Which parts of the cancellation guidance are unclear or need clarification?"
+    ),
+}
 
 
-def dev_server_url() -> str:
-    """Use one dev-server address for both sending events and reading results."""
-    return os.getenv("INNGEST_DEV_SERVER_URL", "http://127.0.0.1:8288").rstrip("/")
+def escape_markdown(text: str) -> str:
+    """Show model or document text literally where Streamlit parses Markdown."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~:$])", r"\\\1", text)
 
 
-@st.cache_resource(max_entries=1, show_spinner=False)
-def get_inngest_client() -> inngest.Inngest:
-    """Reuse the synchronous development client across Streamlit reruns."""
-    return inngest.Inngest(
-        app_id="rag_app",
-        is_production=False,
-        event_api_base_url=dev_server_url(),
-        request_timeout=10,
-    )
+def primary_digest() -> str:
+    return os.getenv("RAG_PRIMARY_DOCUMENT_SHA256", "").strip().lower()
 
 
-def save_uploaded_document(name: str, content: bytes) -> Path:
-    """Atomically save a PDF/DOCX under data/, with stable content-specific paths."""
-    # Strip browser-supplied paths, including Windows separators.
-    filename = Path(name.replace("\\", "/")).name
-    suffix = Path(filename).suffix.lower()
-    if suffix not in {".pdf", ".docx"}:
-        raise ValueError("Choose a PDF or Word .docx file.")
-    if not content or len(content) > MAX_UPLOAD_BYTES:
-        raise ValueError("Choose a nonempty document no larger than 20 MiB.")
-    stem = re.sub(r"[^\w .-]", "_", Path(filename).stem)[:100] or "document"
-    directory = UPLOAD_DIR / hashlib.sha256(content).hexdigest()
-    directory.mkdir(parents=True, exist_ok=True)
-    destination = directory / f"{stem}{suffix}"
-    # Identical uploads keep their source ID; changed files never overwrite a run's input.
-    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temporary:
-        temporary_path = Path(temporary.name)
-        try:
-            temporary.write(content)
-            temporary.flush()
-        except Exception:
-            temporary_path.unlink(missing_ok=True)
-            raise
+def passage_limit() -> int:
+    """Wider retrieval helps compare a primary source with the rest of the corpus."""
+    return 20 if primary_digest() else 5
+
+
+def new_chat_record() -> dict:
+    return {"title": None, "messages": [], "pending": None}
+
+
+def init_state() -> None:
+    """Keep every chat for this browser session only; nothing is stored elsewhere."""
+    if "chats" not in st.session_state:
+        chat_id = uuid.uuid4().hex
+        st.session_state["chats"] = {chat_id: new_chat_record()}
+        st.session_state["active_chat"] = chat_id
+
+
+def active_chat() -> dict:
+    return st.session_state["chats"][st.session_state["active_chat"]]
+
+
+def start_new_chat() -> None:
+    """Open an empty chat, reusing the current one if nothing has been asked yet."""
+    if not active_chat()["messages"]:
+        return
+    chat_id = uuid.uuid4().hex
+    st.session_state["chats"][chat_id] = new_chat_record()
+    st.session_state["active_chat"] = chat_id
+
+
+def open_chat(chat_id: str) -> None:
+    st.session_state["active_chat"] = chat_id
+
+
+def recent_history(messages: list[dict]) -> list[ChatTurn]:
+    """Answered exchanges only: a failed reply never shapes the next search."""
+    turns: list[ChatTurn] = []
+    for question, reply in zip(messages, messages[1:]):
+        if question["role"] == "advisor" and reply.get("status") == "answered":
+            answer = str(reply["output"].get("answer", "")).strip()
+            if answer:
+                turns += [
+                    ChatTurn(role="advisor", text=question["text"]),
+                    ChatTurn(role="simi", text=answer[:4000]),
+                ]
+    return turns[-HISTORY_TURNS:]
+
+
+def request_answer(chat: dict) -> None:
+    """Send the chat's latest advisor message; record a failed reply if sending fails."""
+    question = chat["messages"][-1]["text"]
     try:
-        temporary_path.replace(destination)
-    finally:
-        temporary_path.unlink(missing_ok=True)
-    return destination.resolve()
-
-
-def send_event(name: str, data: dict[str, object]) -> str:
-    """Submit one workflow and return its event ID, not a completion claim."""
-    event_ids = get_inngest_client().send_sync(inngest.Event(name=name, data=data))
-    if len(event_ids) != 1:
-        raise RuntimeError("Inngest did not return exactly one event ID.")
-    return event_ids[0]
-
-
-def fetch_run(event_id: str) -> dict | None:
-    """Read the single run triggered by one of our events, with a bounded request."""
-    url = f"{dev_server_url()}/v1/events/{quote(event_id, safe='')}/runs"
-    try:
-        with urlopen(url, timeout=5) as response:
-            body = json.load(response)
-    except (URLError, TimeoutError, OSError, ValueError) as exc:
-        raise RuntimeError(
-            "Could not read run status. Check that Inngest is running."
-        ) from exc
-    runs = body.get("data") if isinstance(body, dict) else None
-    if not isinstance(runs, list) or len(runs) > 1:
-        raise ValueError("Expected at most one Inngest run for this event.")
-    if not runs:
-        return None
-    if not isinstance(runs[0], dict):
-        raise ValueError("Inngest returned an invalid run.")
-    run = runs[0]
-    # Local event summaries can say Completed before a run ends and omit output.
-    run_id = run.get("run_id")
-    if "output" not in run and isinstance(run_id, str) and run_id:
-        try:
-            with urlopen(
-                f"{dev_server_url()}/v1/runs/{quote(run_id, safe='')}", timeout=5
-            ) as response:
-                detail = json.load(response)
-        except (URLError, TimeoutError, OSError, ValueError) as exc:
-            raise RuntimeError(
-                "Could not read run details. Check that Inngest is running."
-            ) from exc
-        run = detail.get("data") if isinstance(detail, dict) else None
-        if not isinstance(run, dict) or run.get("run_id") != run_id:
-            raise ValueError("Inngest returned invalid run details.")
-    return run
-
-
-def track_event(kind: str, event_id: str, label: str) -> None:
-    """Retain the current event and its output when another widget reruns the app."""
-    st.session_state[kind] = {
+        request = RAGAnswerRequest(
+            question=question,
+            top_k=passage_limit(),
+            history=recent_history(chat["messages"][:-1]),
+        )
+        event_id = send_event("rag/answer_documents", request.model_dump())
+    except Exception:
+        chat["messages"].append(
+            {
+                "role": "simi",
+                "status": "failed",
+                "error": "Simi couldn't send this question. Check that the guidance "
+                "service and Inngest are running, then ask again.",
+            }
+        )
+        return
+    chat["pending"] = {
         "event_id": event_id,
-        "label": label,
+        "question": question,
         "phase": "waiting",
         "started": time.monotonic(),
-        "status": "Queued",
     }
 
 
-def display_output(kind: str, output: dict) -> None:
-    """Show the written answer with numbered passages; retain older search results."""
-    if kind == "ingestion":
-        result = RAGIngestResult.model_validate(output)
-        if result.status == "no_text":
-            st.warning("No extractable text was found. Scanned PDFs may need OCR.")
-        else:
-            st.success(
-                f"Indexed {result.ingested} chunks. Confirm every selected document is indexed before asking questions."
-            )
-        return
-    if "answer" in output:
-        # Older saved answers contain a summary but no retrievable passage details.
-        answer = RAGQueryResult.model_validate(
-            {**output, "hits": output.get("hits", [])}
+def ask(question: str) -> None:
+    chat = active_chat()
+    chat["messages"].append({"role": "advisor", "text": question})
+    if chat["title"] is None:
+        chat["title"] = question[:TITLE_CHARACTERS] + (
+            "…" if len(question) > TITLE_CHARACTERS else ""
         )
-        st.subheader("Answer")
-        st.text(answer.answer)
-        st.caption(
-            "This app has not checked or changed an account or approved a refund. "
-            "Individual eligibility requires an authorised account check against the applicable criteria."
-        )
-        if "hits" not in output:
-            if answer.sources:
-                st.subheader("Sources")
-                for source in answer.sources:
-                    st.text(source)
-            st.info(
-                "This saved answer does not include its supporting passages. "
-                "Ask the question again to retrieve them and check its citations."
-            )
-            return
-        st.subheader("Supporting passages")
-    result = RAGSearchResult.model_validate(output)
-    if not result.hits:
-        st.info("No passages were returned. Ingest a document successfully first.")
+    request_answer(chat)
+
+
+def ask_again() -> None:
+    """Resend the advisor's last question as a new run after a failed reply."""
+    chat = active_chat()
+    chat["messages"].pop()
+    request_answer(chat)
+
+
+def render_passage(number: int, hit) -> None:
+    payload = hit.payload or {}
+    label = f"[{number}] {Path(str(payload.get('source', 'Unknown source'))).name}"
+    if payload.get("page_label") is not None:
+        label += f" · page {payload['page_label']}"
+    if primary_digest() and payload.get("document_sha256") == primary_digest():
+        label += " · primary source"
+    st.markdown(f"**{escape_markdown(label)}**")
+    # Treat document contents as text, not executable HTML or Markdown.
+    st.text(str(payload.get("text", "")))
+
+
+def render_answer(message: dict, question: str, key: str) -> None:
+    output = message["output"]
+    RAGQueryResult.model_validate({**output, "hits": output.get("hits", [])})
+    # Read the stored wire payload: a hot-reloaded older model could drop new fields.
+    hits = RAGSearchResult.model_validate({"hits": output.get("hits", [])}).hits
+    answer_text = str(output["answer"])
+    st.text(answer_text)
+    searched = str(output.get("search_question") or "").strip()
+    if searched and searched.casefold() != question.strip().casefold():
+        st.caption(f":material/search: Searched for: {escape_markdown(searched)}")
+    st.caption(NO_ACTION_NOTE)
+    if not hits:
         return
-    st.caption(
-        f"{len(result.hits)} passages from {len(result.sources)} sources. "
-        "Similarity scores rank matches; they are not confidence percentages."
+    cited = sorted(
+        {
+            int(number)
+            for number in re.findall(r"\[(\d+)\]", answer_text)
+            if 1 <= int(number) <= len(hits)
+        }
     )
-    for index, hit in enumerate(result.hits, start=1):
-        payload = hit.payload or {}
-        source = str(payload.get("source", "Unknown source"))
-        with st.expander(
-            f"[{index}] {Path(source).name} · score {hit.score:.3f}",
-            expanded=index == 1,
+    with st.expander(
+        f"Sources · {len(cited)} cited", icon=":material/menu_book:", type="compact"
+    ):
+        for number in cited:
+            render_passage(number, hits[number - 1])
+        uncited = [n for n in range(1, len(hits) + 1) if n not in cited]
+        if uncited and st.toggle(
+            f"Show {len(uncited)} retrieved passages Simi did not cite",
+            key=f"uncited_{key}",
         ):
-            # Treat uploaded document contents as text, not executable HTML or Markdown.
-            st.text(str(payload.get("text", "")))
-            st.caption(f"Source: {source}")
-            if payload.get("page_label") is not None:
-                st.caption(f"Page: {payload['page_label']}")
-            if payload.get("chunk_index") is not None:
-                st.caption(f"Chunk index: {payload['chunk_index']}")
+            for number in uncited:
+                render_passage(number, hits[number - 1])
+        st.caption(
+            "Retrieval ranks passages by similarity; a citation does not prove the "
+            "passage fully supports the claim."
+        )
 
 
-def display_run(kind: str) -> None:
+def render_messages(chat_id: str, chat: dict) -> None:
+    messages = chat["messages"]
+    for index, message in enumerate(messages):
+        if message["role"] == "advisor":
+            with st.chat_message("user", avatar=ADVISOR_AVATAR):
+                st.text(message["text"])
+            continue
+        question = messages[index - 1]["text"] if index else ""
+        with st.chat_message("assistant", avatar=SIMI_AVATAR):
+            if message["status"] == "answered":
+                render_answer(message, question, f"{chat_id}_{index}")
+            else:
+                st.error(message["error"], icon=":material/error:")
+                if index == len(messages) - 1 and chat["pending"] is None:
+                    st.button(
+                        "Ask again",
+                        key=f"retry_{chat_id}",
+                        icon=":material/refresh:",
+                        on_click=ask_again,
+                    )
+
+
+def poll_pending(chat_id: str) -> None:
     """Poll without a blocking sleep loop; pausing never cancels or resends a job."""
-    job = st.session_state.get(kind)
+    chat = st.session_state["chats"][chat_id]
+    job = chat["pending"]
     if job is None:
         return
-    st.caption(job["label"])
-    with st.expander("Run details", icon=":material/info:"):
-        st.text(f"Event: {job['event_id']}")
-        st.link_button("Inspect in Inngest", f"{dev_server_url()}/functions")
     if job["phase"] == "waiting":
         try:
             if time.monotonic() - job["started"] >= POLL_TIMEOUT_SECONDS:
                 raise TimeoutError(
-                    "Still waiting after two minutes. The run may still be working."
+                    "Still waiting after two minutes. The answer may still be on its way."
                 )
             run = fetch_run(job["event_id"])
-            if run:
-                job["status"] = run.get("status", "Unknown")
-                if job["status"] == "Completed":
-                    output = run.get("output")
-                    if output is None:
-                        raise RuntimeError(
-                            "The run reports completion but has no result. Check its output in Inngest before retrying."
-                        )
-                    if isinstance(output, str):
-                        output = json.loads(output)
-                    # A session may still be tracking a retrieval-only run from before reload.
-                    model = (
-                        RAGIngestResult
-                        if kind == "ingestion"
-                        else (
-                            RAGQueryResult
-                            if isinstance(output, dict) and "answer" in output
-                            else RAGSearchResult
-                        )
-                    )
-                    validation_output = output
-                    if (
-                        kind != "ingestion"
-                        and isinstance(output, dict)
-                        and "answer" in output
-                    ):
-                        validation_output = {**output, "hits": output.get("hits", [])}
-                    model.model_validate(validation_output)
-                    # Preserve the wire payload: an older imported model can silently
-                    # discard new fields during model_dump after Streamlit hot reload.
-                    job["output"] = output
-                    job["phase"] = "completed"
-                elif job["status"] in {"Failed", "Cancelled"}:
-                    job["phase"] = "failed"
-            st.session_state[kind] = job
+            status = run.get("status") if run else None
+            if status == "Completed":
+                output = run_output(run)
+                if not isinstance(output, dict):
+                    raise ValueError("The answer run returned an unexpected result.")
+                RAGQueryResult.model_validate(
+                    {**output, "hits": output.get("hits", [])}
+                )
+                # Keep the wire payload, not a re-dumped model (see render_answer).
+                chat["messages"].append(
+                    {"role": "simi", "status": "answered", "output": output}
+                )
+                chat["pending"] = None
+            elif status in {"Failed", "Cancelled"}:
+                chat["messages"].append(
+                    {
+                        "role": "simi",
+                        "status": "failed",
+                        "error": "Simi couldn't finish this answer. Ask again, or "
+                        f"inspect the run in Inngest ({dev_server_url()}).",
+                    }
+                )
+                chat["pending"] = None
         except (RuntimeError, ValueError, TimeoutError) as exc:
             job.update(phase="paused", error=str(exc))
-            st.session_state[kind] = job
-        if job["phase"] != "waiting":
-            # Rebuild the fragment without a timer once polling is no longer needed.
+        if job["phase"] != "waiting" or chat["pending"] is None:
+            # Rebuild the page without a timer once polling is no longer needed.
             st.rerun()
-    if job["phase"] == "completed":
-        display_output(kind, job["output"])
-    elif job["phase"] == "failed":
-        st.error(
-            f"Run {job['status'].lower()}. Open Inngest to inspect the failed step."
+    with st.chat_message("assistant", avatar=SIMI_AVATAR):
+        if job["phase"] == "paused":
+            st.warning(job["error"], icon=":material/hourglass_disabled:")
+            if st.button(
+                "Check again", key=f"check_{chat_id}", icon=":material/refresh:"
+            ):
+                job.update(phase="waiting", started=time.monotonic())
+                st.rerun()
+        else:
+            st.status(":shimmer[Checking the guidance]", type="compact")
+
+
+def render_sidebar() -> None:
+    chats = st.session_state["chats"]
+    with st.sidebar:
+        st.button(
+            "New chat",
+            key="new_chat",
+            type="primary",
+            icon=":material/add:",
+            width="stretch",
+            on_click=start_new_chat,
         )
-    elif job["phase"] == "paused":
-        st.warning(job["error"])
-        if st.button(
-            "Check this run again", key=f"check_{kind}", icon=":material/refresh:"
-        ):
-            job.update(phase="waiting", started=time.monotonic())
-            st.session_state[kind] = job
-            st.rerun()
-    else:
-        st.info(f"Run status: {job['status']}")
-
-
-def display_tracked_run(kind: str) -> None:
-    """Schedule refreshes only while this run is waiting, keeping finished results still."""
-    job = st.session_state.get(kind)
-    interval = 2 if job and job["phase"] == "waiting" else None
-    st.fragment(display_run, run_every=interval, key=f"run_{kind}")(kind)
+        started = [(cid, chat) for cid, chat in chats.items() if chat["messages"]]
+        if started:
+            st.caption("This session")
+        for chat_id, chat in reversed(started):
+            st.button(
+                escape_markdown(chat["title"] or "Untitled chat"),
+                key=f"open_{chat_id}",
+                type="secondary"
+                if chat_id == st.session_state["active_chat"]
+                else "tertiary",
+                icon=":material/hourglass_top:"
+                if chat["pending"]
+                else ":material/chat_bubble:",
+                width="stretch",
+                on_click=open_chat,
+                args=(chat_id,),
+            )
+        st.space("medium")
+        with st.expander("About this guidance", icon=":material/info:"):
+            st.text(
+                os.getenv("RAG_CORPUS_LABEL")
+                or "Unlabelled guidance set. Ask the guidance owner which documents are loaded."
+            )
+            if primary_digest():
+                st.caption(
+                    "A primary document is configured. Simi leads with its passages and "
+                    "flags unresolved differences; primary status does not make draft terms final."
+                )
+            st.caption(
+                "Chats last for this browser session only. Answers can miss evidence: "
+                "check the cited sources before acting on anything consequential."
+            )
+        st.caption(
+            "General process guidance only. Simi cannot see or change accounts. "
+            "Never enter patient names, contact details or other identifying information."
+        )
 
 
 def main() -> None:
-    """Build the local UI without importing main.py or opening Qdrant storage."""
+    """Build the chat without importing main.py or opening Qdrant storage."""
     st.set_page_config(
-        page_title="Advisor Answer Desk",
-        page_icon=":material/find_in_page:",
+        page_title="Simi · SimpleOnline Healthcare",
+        page_icon=":material/support_agent:",
         layout="centered",
     )
-    for kind in ("ingestion", "query"):
-        st.session_state.setdefault(kind, None)
-    st.title("Advisor Answer Desk")
-    st.caption(
-        "Find process guidance, check its sources, and see what needs clarification."
+    st.logo(
+        SIDEBAR_LOGO,
+        icon_image=HEADER_LOGO,
+        link="https://www.simpleonlinehealthcare.com",
+        size="large",
     )
-    with st.container(border=True):
-        st.markdown("**Document set**")
-        st.text(
-            os.getenv("RAG_CORPUS_LABEL")
-            or "Unverified — confirm the selected documents before use"
-        )
-        st.caption(
-            "Presenter-supplied label. Verify the corpus checklist and successful indexing of every document."
-        )
-        if os.getenv("RAG_PRIMARY_DOCUMENT_SHA256", "").strip():
-            st.caption(
-                "A primary document is configured. Answers use its retrieved passages first "
-                "and flag unresolved differences; primary status does not make draft terms final."
-            )
-    st.caption(
-        "Each question stands alone. General guidance only: no account lookup or actions. "
-        "Use fictional material until the model route is approved for internal guidance; do not enter patient details."
+    init_state()
+    render_sidebar()
+    chat_id = st.session_state["active_chat"]
+    chat = active_chat()
+
+    prompt = st.chat_input(
+        "Ask Simi a process question (no patient details)",
+        key=f"chat_input_{chat_id}",
+        max_chars=2000,
+        disabled=chat["pending"] is not None,
     )
+    if not chat["messages"]:
+        st.title("Hi, I'm Simi")
+        st.markdown(
+            "I answer process questions from the approved advisor guidance and show "
+            "the sources I used. I can't see or change customer accounts."
+        )
+        suggestions = st.empty()
+        selected = suggestions.pills(
+            "Suggested questions",
+            list(SUGGESTIONS),
+            key=f"suggestions_{chat_id}",
+            label_visibility="collapsed",
+        )
+        if selected and not prompt:
+            prompt = SUGGESTIONS[selected]
+        if prompt:
+            suggestions.empty()
+    if prompt and prompt.strip() and chat["pending"] is None:
+        ask(prompt.strip())
+        # Redraw with the input disabled and the pending reply visible.
+        st.rerun()
 
-    with st.expander("Prepare guidance · presenter controls"), st.form("ingest_form"):
-        uploaded = st.file_uploader(
-            "Choose a PDF or Word document (up to 20 MiB)",
-            type=["pdf", "docx"],
-            max_upload_size=MAX_UPLOAD_BYTES // (1024 * 1024),
-            key="document_upload",
-        )
-        ingest = st.form_submit_button(
-            "Ingest document",
-            key="submit_ingestion",
-            type="primary",
-            icon=":material/upload_file:",
-            width="stretch",
-        )
-    ingestion_output = st.container()
-
-    with st.form("query_form"):
-        st.subheader("Ask an advisor question")
-        st.caption(
-            "Example questions: How can someone delay their next order? "
-            "What cancellation conditions apply? Which details need clarification?"
-        )
-        question = st.text_input(
-            "Your question",
-            max_chars=2000,
-            key="question",
-            placeholder="What does the guidance say, and which conditions apply?",
-        )
-        top_k = st.number_input(
-            "Maximum passages",
-            min_value=1,
-            max_value=20,
-            value=20 if os.getenv("RAG_PRIMARY_DOCUMENT_SHA256", "").strip() else 5,
-            step=1,
-            key="top_k",
-            help="Return up to this many chunks, ranked by similarity. A configured primary source defaults to 20 to help compare guidance; relevant passages may still be missed.",
-        )
-        query = st.form_submit_button(
-            "Ask",
-            key="submit_query",
-            type="primary",
-            icon=":material/search:",
-            width="stretch",
-        )
-    query_output = st.container()
-
-    # Render both forms first so a slow network call does not hide the search controls.
-    if ingest:
-        st.session_state["ingestion"] = None
-        st.session_state["query"] = None
-        if uploaded is None:
-            ingestion_output.warning("Choose a document first.")
-        else:
-            try:
-                with ingestion_output, st.spinner("Saving document…"):
-                    path = save_uploaded_document(uploaded.name, uploaded.getvalue())
-            except ValueError as exc:
-                ingestion_output.warning(str(exc))
-            except OSError:
-                ingestion_output.error(
-                    "Could not save the upload. Check local disk space and permissions."
-                )
-            else:
-                try:
-                    with ingestion_output, st.spinner("Submitting ingestion…"):
-                        event_id = send_event(
-                            "rag/ingest_document", {"path": str(path)}
-                        )
-                    track_event("ingestion", event_id, uploaded.name)
-                except Exception:
-                    ingestion_output.error(
-                        "Could not submit the document. Check the Inngest server and dashboard before retrying if delivery is uncertain."
-                    )
-    if query:
-        # A failed submission must not leave the previous answer under the new question.
-        st.session_state["query"] = None
-        if not question.strip():
-            query_output.warning("Enter a question first.")
-        else:
-            try:
-                request = RAGSearchRequest(question=question, top_k=int(top_k))
-                with query_output, st.spinner("Requesting an answer…"):
-                    event_id = send_event("rag/answer_documents", request.model_dump())
-                track_event("query", event_id, request.question)
-            except Exception:
-                query_output.error(
-                    "Could not submit the question. Check the Inngest server and dashboard before retrying."
-                )
-    with ingestion_output:
-        display_tracked_run("ingestion")
-    with query_output:
-        display_tracked_run("query")
+    render_messages(chat_id, chat)
+    job = chat["pending"]
+    interval = 2 if job and job["phase"] == "waiting" else None
+    st.fragment(poll_pending, run_every=interval, key=f"poll_{chat_id}")(chat_id)
 
 
 if __name__ == "__main__":

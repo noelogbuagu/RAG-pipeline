@@ -6,6 +6,12 @@ deliverable is a working local RAG demonstration. Snowflake deployment, Cortex
 model integration, and migration of storage/workflows have **not** been built or
 validated. The owner has not selected a Snowflake runtime or replacement backend.
 
+> **Update (branch `simi-chat-app`, milestone 29 of the build journal):** the UI
+> described below has since been redesigned as **Simi**, a branded chat with no
+> upload. Where this document mentions uploads or the "Maximum passages" control,
+> read the README and `docs/ARCHITECTURE.md` instead. The backend contracts,
+> primary-source rules, `fetch_run` fallback and no-account-action note are unchanged.
+
 ## Start here
 
 1. Open [the repository](https://github.com/noelogbuagu/RAG-pipeline), check out

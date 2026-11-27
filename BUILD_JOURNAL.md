@@ -1006,3 +1006,92 @@ passed again before the commit, as did whitespace checks. The live validation in
 milestone 27 remains the semantic evidence; handoff preparation changes documentation
 only. Credentials, internal source files,
 database contents and private evidence remain ignored and excluded from the commit.
+
+## 29. Redesign the app as Simi, a branded advisor chat
+
+**Date:** 27 November 2026 · **Status:** Implemented and checked locally; branch `simi-chat-app`, not yet committed
+
+**Goal.** Advisors should not upload anything. The guidance is already indexed, so
+they open a chat, ask process questions, and start new chats. The agent is named
+**Simi**, matching the Simi agent SimpleOnline Healthcare uses elsewhere, and the
+look follows the company's public brand.
+
+**Decisions agreed with the owner (and why).**
+
+| Question | Choice | Reason |
+| --- | --- | --- |
+| Follow-up questions such as "what if it was the 6-month plan?" | Rewrite the follow-up into one standalone question, then search and answer as before | Keeps answers grounded in fresh passages only. Earlier answers never act as evidence, so citations keep their meaning. Costs one small model call per follow-up. |
+| New chats | Sidebar list of this session's chats plus **New chat**; nothing stored | Chats may contain details an advisor should not have typed. Storing them would add retention and privacy duties. Refreshing the page clears them. |
+| Loading guidance | Admin script `scripts/index_guidance.py` | Reuses the existing ingest workflow; about 90 lines, no admin page to secure. |
+| Live check corpus | Copy of the internal database, read-only, on separate ports | The original rehearsal on ports 8000/8288/8501 stayed up and untouched. |
+
+**What was built.**
+
+- `workflow_client.py`: `send_event`, `fetch_run` (keeping the fallback to
+  authoritative run details) and `run_output`, moved out of the UI so the UI and
+  the indexing script share one tested transport. The Streamlit cache became
+  `lru_cache`.
+- `custom_types.py`: `ChatTurn`, `RAGAnswerRequest` (at most six earlier turns,
+  roles `advisor` or `simi`) and an optional `search_question` on `RAGQueryResult`.
+- `answer_generator.rewrite_question` and a `rewrite-question` step in the answer
+  workflow, between `validate-query` and `embed-query`. With no history it makes no
+  model call; unusable output falls back to the advisor's own wording. The rewrite
+  prompt treats history as untrusted data and must not add facts or identifying
+  details. The retrieval-only workflow keeps its original steps.
+- `streamlit_app.py`: rebuilt as the chat. Welcome screen with three suggested
+  questions, session chat list, pending status, a failed-send or failed-run message
+  with **Ask again**, **Check again** for a paused poll, a "Searched for" line when a
+  question was rewritten, a **Sources** expander showing only cited passages (toggle
+  for the rest, primary-source label kept), and the fixed no-account-action note under
+  every answer. Upload, the passage-count control, scores and Inngest links are gone
+  from the advisor view. Passage limit is 20 with a primary document configured,
+  otherwise 5. Failed turns are never sent as history.
+- `.streamlit/config.toml`: locked light theme from the live simpleonlinehealthcare.com
+  stylesheet (navy `#0d091d`, purple `#6038ff`, mint `#39ffc4`, Roboto), navy sidebar
+  using the official white and mint logo. Headings use EB Garamond because the site's
+  Quincy CF is a licensed font and EB Garamond is the site's own fallback. No custom CSS.
+  The logo loads from the company CDN and is not stored in this repository.
+- Docs: README, ARCHITECTURE, ADVISOR_DEMO, examples README, TROUBLESHOOTING,
+  `.env.example` (adds `OPENAI_REWRITE_MODEL`) and a status note on the Cortex handoff.
+
+**Checks actually performed.**
+
+- 63 automated tests pass (55 before), plus Ruff lint and format. They mock model
+  calls. New tests cover the rewrite step (no history, history sent as data, bad output
+  falls back), answer-workflow replay, history bounds, transport, the indexing script,
+  and the chat flow: no resend on rerun, send failure and **Ask again**, failed runs
+  excluded from history, paused and timeout states, disabled input while pending,
+  New chat and switching.
+- Live check against the copied internal corpus (111 chunks verified in the copy),
+  through real Inngest, OpenAI and Qdrant, on ports 8001/8300/8502. Seen in the
+  browser: the branded welcome screen; the delay question answered with citations;
+  a follow-up rewritten and answered; New chat and switching between chats; the
+  early-cancellation fee conflict (£50 vs £75) left unresolved with a clarification;
+  the missing claim deadline reported as a placeholder; the individual eligibility
+  question opening with "Eligibility cannot be determined from this guidance"; and a
+  real send failure (Inngest stopped) shown in the turn, then recovered with **Ask again**.
+- The first rewrite only restated the follow-up and did not name the plan. After the
+  prompt was told to name the product, plan and process, a follow-up ("And if it
+  started on 10 December instead?") became "For a Commitment Plan started on 10
+  December 2026, what early-cancellation fee applies?".
+
+**Known limits and findings.**
+
+- The pricing weakness from milestone 27 remains and looks worse in chat: a question
+  about the highest-dose price returned several secondary prices and guessed which
+  product was "highest-dose". Do not use Simi for prices until reviewed price tables
+  are indexed.
+- One answer began "Based on the primary passages" but cited a secondary passage too.
+  Source-group labels are still imprecise; the **Sources** expander shows which passage
+  is primary.
+- Not exercised live: a failed run, the paused-poll state and the two-minute timeout
+  (tests only), dark mode (the theme is locked light), narrow or mobile screens, and
+  more than one chat waiting at once. By design only the open chat is polled, so a
+  reply for a background chat is picked up when that chat is opened again.
+- Replies appear whole after the workflow finishes; there is no word-by-word
+  streaming. There is no sign-in, saved history or rate limiting. The rewrite sends up to
+  six earlier messages, including Simi's earlier answers, to OpenAI.
+- The isolated stack must not use Inngest port 8289 while another dev server runs:
+  8289 is the default connect-gateway port and silently shared the address. Ports 8001,
+  8300 and 8502 were used instead.
+- No Snowflake deployment, data transfer or Cortex model integration was done.

@@ -1,12 +1,8 @@
-"""Check local upload safety, event transport, and UI rerun behavior."""
+"""Check the Simi chat flow, history, failure states and rerun safety."""
 
-import io
 import json
-import tempfile
 import unittest
-from pathlib import Path
-from unittest.mock import Mock, patch
-from urllib.error import URLError
+from unittest.mock import patch
 
 from pydantic import create_model
 from streamlit.testing.v1 import AppTest
@@ -20,408 +16,235 @@ def render_app():
     streamlit_app.main()
 
 
-class StreamlitAppTests(unittest.TestCase):
+def hit(number, text, **payload):
+    return {
+        "id": number,
+        "version": 0,
+        "score": 0.9,
+        "payload": {"text": text, "source": f"/data/guide-{number}.pdf", **payload},
+    }
+
+
+ANSWER = {
+    "answer": "Use the portal to delay the order. [1]",
+    "sources": ["/data/guide-1.pdf", "/data/guide-2.pdf"],
+    "num_contexts": 2,
+    "hits": [hit(1, "Cited evidence", page_label="3"), hit(2, "Uncited evidence")],
+    "search_question": "How can someone delay their next order?",
+}
+
+
+def completed(output=ANSWER):
+    return {"status": "Completed", "output": json.dumps(output)}
+
+
+def texts(app):
+    return [item.value for item in app.text]
+
+
+def captions(app):
+    return [item.value for item in app.caption]
+
+
+class SimiChatTests(unittest.TestCase):
     def setUp(self):
-        environment = patch.dict("os.environ", {"RAG_PRIMARY_DOCUMENT_SHA256": ""})
+        environment = patch.dict(
+            "os.environ", {"RAG_PRIMARY_DOCUMENT_SHA256": "", "RAG_CORPUS_LABEL": ""}
+        )
         environment.start()
         self.addCleanup(environment.stop)
 
-    def test_primary_document_configuration_is_visible(self):
-        with patch.dict("os.environ", {"RAG_PRIMARY_DOCUMENT_SHA256": "a" * 64}):
-            app = AppTest.from_function(render_app).run()
-        self.assertTrue(
-            any("A primary document is configured" in c.value for c in app.caption)
-        )
+    def ask(self, app, question):
+        app.chat_input[0].set_value(question).run()
         self.assertFalse(app.exception)
-        self.assertEqual(app.number_input(key="top_k").value, 20)
+        return app
 
-    def test_event_run_summary_is_resolved_to_authoritative_run_details(self):
-        summary = {"run_id": "run/123", "status": "Completed", "ended_at": None}
-        detail = {"run_id": "run/123", "status": "Running", "ended_at": None}
-        with patch(
-            "streamlit_app.urlopen",
-            side_effect=[
-                io.BytesIO(json.dumps({"data": [summary]}).encode()),
-                io.BytesIO(json.dumps({"data": detail}).encode()),
+    def test_welcome_shows_simi_suggestions_and_no_upload(self):
+        with patch.dict("os.environ", {"RAG_CORPUS_LABEL": "FICTIONAL demo v1"}):
+            app = AppTest.from_function(render_app).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.title[0].value, "Hi, I'm Simi")
+        self.assertEqual(len(app.get("file_uploader")), 0)
+        self.assertEqual(len(app.pills[0].options), 3)
+        self.assertIn("FICTIONAL demo v1", texts(app))
+        self.assertTrue(any("Never enter patient" in c for c in captions(app)))
+        self.assertEqual(app.button(key="new_chat").label, "New chat")
+
+    def test_answer_shows_note_and_cited_sources_without_resending_on_rerun(self):
+        with (
+            patch("streamlit_app.send_event", return_value="answer-1") as send,
+            patch("streamlit_app.fetch_run", return_value=completed()) as fetch,
+        ):
+            app = self.ask(AppTest.from_function(render_app).run(), "  Delay?  ")
+            send.assert_called_once_with(
+                "rag/answer_documents",
+                {"question": "Delay?", "top_k": 5, "history": []},
+            )
+            self.assertIn(ANSWER["answer"], texts(app))
+            self.assertIn(ui.NO_ACTION_NOTE, captions(app))
+            self.assertTrue(any("Searched for" in c for c in captions(app)))
+            self.assertIn("Sources · 1 cited", [e.label for e in app.expander])
+            self.assertIn("Cited evidence", texts(app))
+            self.assertNotIn("Uncited evidence", texts(app))
+            app.toggle[0].set_value(True).run()
+            self.assertIn("Uncited evidence", texts(app))
+            app.run()
+            send.assert_called_once()
+            fetch.assert_called_once_with("answer-1")
+        self.assertIsNone(ui_active(app)["pending"])
+
+    def test_follow_up_sends_answered_history_and_primary_passage_limit(self):
+        with (
+            patch.dict("os.environ", {"RAG_PRIMARY_DOCUMENT_SHA256": "a" * 64}),
+            patch("streamlit_app.send_event", side_effect=["a-1", "a-2"]) as send,
+            patch("streamlit_app.fetch_run", return_value=completed()),
+        ):
+            app = self.ask(AppTest.from_function(render_app).run(), "First?")
+            self.ask(app, "And for six months?")
+        data = send.call_args.args[1]
+        self.assertEqual(data["top_k"], 20)
+        self.assertEqual(
+            data["history"],
+            [
+                {"role": "advisor", "text": "First?"},
+                {"role": "simi", "text": ANSWER["answer"]},
             ],
-        ) as http:
-            self.assertEqual(ui.fetch_run("event-123"), detail)
-            self.assertTrue(http.call_args.args[0].endswith("/v1/runs/run%2F123"))
+        )
 
-    def test_run_details_return_output_and_reject_unavailable_or_invalid_data(self):
-        summary = {"run_id": "run-123", "status": "Completed"}
-        completed = {"run_id": "run-123", "status": "Completed", "output": {"hits": []}}
-        for response, error in [
-            ({"data": completed}, None),
-            ({"data": {"run_id": "other"}}, ValueError),
-            ({"data": []}, ValueError),
-            (URLError("offline"), RuntimeError),
-        ]:
-            with (
-                self.subTest(response=response),
-                patch(
-                    "streamlit_app.urlopen",
-                    side_effect=[
-                        io.BytesIO(json.dumps({"data": [summary]}).encode()),
-                        response
-                        if isinstance(response, Exception)
-                        else io.BytesIO(json.dumps(response).encode()),
-                    ],
-                ),
-            ):
-                if error:
-                    with self.assertRaises(error):
-                        ui.fetch_run("event")
-                else:
-                    self.assertEqual(ui.fetch_run("event"), completed)
+    def test_suggestion_starts_the_chat(self):
+        label = next(iter(ui.SUGGESTIONS))
+        with (
+            patch("streamlit_app.send_event", return_value="s-1") as send,
+            patch("streamlit_app.fetch_run", return_value=completed()),
+        ):
+            app = AppTest.from_function(render_app).run()
+            app.pills[0].set_value(label).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(send.call_args.args[1]["question"], ui.SUGGESTIONS[label])
+        self.assertEqual(len(app.title), 0)
+
+    def test_new_chat_keeps_previous_chat_in_sidebar(self):
+        with (
+            patch("streamlit_app.send_event", return_value="c-1"),
+            patch("streamlit_app.fetch_run", return_value=completed()),
+        ):
+            app = self.ask(AppTest.from_function(render_app).run(), "Old chat?")
+            first = app.session_state["active_chat"]
+            app.button(key="new_chat").click().run()
+            self.assertEqual(app.title[0].value, "Hi, I'm Simi")
+            self.assertNotIn(ANSWER["answer"], texts(app))
+            app.button(key="new_chat").click().run()
+            self.assertEqual(len(app.session_state["chats"]), 2)
+            app.button(key=f"open_{first}").click().run()
+        self.assertFalse(app.exception)
+        self.assertIn(ANSWER["answer"], texts(app))
+        self.assertEqual(app.session_state["active_chat"], first)
+
+    def test_send_failure_shows_in_that_turn_and_ask_again_resends(self):
+        with patch("streamlit_app.send_event", side_effect=RuntimeError("offline")):
+            app = self.ask(AppTest.from_function(render_app).run(), "Delay?")
+        self.assertIn("couldn't send", app.error[0].value)
+        self.assertNotIn(ANSWER["answer"], texts(app))
+        with (
+            patch("streamlit_app.send_event", return_value="retry-1") as send,
+            patch("streamlit_app.fetch_run", return_value=completed()),
+        ):
+            chat_id = app.session_state["active_chat"]
+            app.button(key=f"retry_{chat_id}").click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(send.call_args.args[1]["question"], "Delay?")
+        self.assertIn(ANSWER["answer"], texts(app))
+        self.assertEqual(len(app.error), 0)
+
+    def test_failed_run_is_never_sent_as_history(self):
+        with (
+            patch("streamlit_app.send_event", side_effect=["f-1", "f-2"]) as send,
+            patch("streamlit_app.fetch_run", return_value={"status": "Failed"}),
+        ):
+            app = self.ask(AppTest.from_function(render_app).run(), "First?")
+            self.assertIn("couldn't finish", app.error[0].value)
+            self.ask(app, "Second?")
+        self.assertEqual(send.call_args.args[1]["history"], [])
+
+    def test_paused_run_disables_input_and_check_again_uses_same_event(self):
+        with (
+            patch("streamlit_app.send_event", return_value="p-1") as send,
+            patch(
+                "streamlit_app.fetch_run", side_effect=RuntimeError("Server offline")
+            ),
+        ):
+            app = self.ask(AppTest.from_function(render_app).run(), "Delay?")
+        self.assertIn("Server offline", app.warning[0].value)
+        self.assertTrue(app.chat_input[0].proto.disabled)
+        with patch("streamlit_app.fetch_run", return_value=completed()) as fetch:
+            chat_id = app.session_state["active_chat"]
+            app.button(key=f"check_{chat_id}").click().run()
+            fetch.assert_called_once_with("p-1")
+        send.assert_called_once()
+        self.assertFalse(app.exception)
+        self.assertIn(ANSWER["answer"], texts(app))
+        self.assertFalse(app.chat_input[0].proto.disabled)
 
     def test_completed_run_without_output_pauses_with_clear_message(self):
         with (
-            patch("streamlit_app.send_event", return_value="query-123"),
+            patch("streamlit_app.send_event", return_value="n-1"),
             patch("streamlit_app.fetch_run", return_value={"status": "Completed"}),
         ):
-            app = AppTest.from_function(render_app).run()
-            app.text_input(key="question").set_value("Test question")
-            app.button(key="submit_query").click().run()
-        self.assertEqual(app.session_state["query"]["phase"], "paused")
+            app = self.ask(AppTest.from_function(render_app).run(), "Delay?")
+        self.assertEqual(ui_active(app)["pending"]["phase"], "paused")
         self.assertIn("has no result", app.warning[0].value)
-        self.assertFalse(app.exception)
 
-    def test_advisor_context_and_configured_fictional_label_are_visible(self):
-        with patch.dict(
-            "os.environ", {"RAG_CORPUS_LABEL": "FICTIONAL Example Club v1"}
-        ):
-            app = AppTest.from_function(render_app).run()
-        self.assertEqual(app.title[0].value, "Advisor Answer Desk")
-        self.assertIn("FICTIONAL Example Club v1", [item.value for item in app.text])
-        self.assertTrue(
-            any("Each question stands alone" in item.value for item in app.caption)
-        )
-        self.assertFalse(app.exception)
-
-    def test_new_submission_failure_clears_previous_answer(self):
-        app = AppTest.from_function(render_app)
-        app.session_state["query"] = {
-            "event_id": "previous",
-            "label": "Old question",
-            "phase": "completed",
-            "output": {
-                "answer": "Previous answer",
-                "sources": [],
-                "num_contexts": 0,
-                "hits": [],
-            },
-        }
-        app.run()
-        self.assertIn("Previous answer", [item.value for item in app.text])
-        with patch("streamlit_app.send_event", side_effect=RuntimeError("offline")):
-            app.text_input(key="question").set_value("New question")
-            app.button(key="submit_query").click().run()
-        self.assertIsNone(app.session_state["query"])
-        self.assertNotIn("Previous answer", [item.value for item in app.text])
-        self.assertIn("Could not submit", app.error[0].value)
-        self.assertFalse(app.exception)
-
-    def test_polled_legacy_answer_is_displayed_without_inventing_passages(self):
-        output = {
-            "answer": "An older answer.",
-            "sources": ["guide.pdf"],
-            "num_contexts": 3,
-        }
+    def test_timeout_preserves_event_and_does_not_resubmit(self):
         with (
-            patch("streamlit_app.send_event", return_value="legacy-123"),
-            patch(
-                "streamlit_app.fetch_run",
-                return_value={"status": "Completed", "output": json.dumps(output)},
-            ),
+            patch("streamlit_app.send_event", return_value="t-1") as send,
+            patch("streamlit_app.fetch_run", return_value=None),
+            patch("streamlit_app.POLL_TIMEOUT_SECONDS", 0),
         ):
-            app = AppTest.from_function(render_app).run()
-            app.text_input[0].set_value("Question")
-            app.button(key="submit_query").click().run()
-            self.assertEqual(len(app.exception), 0)
-            self.assertEqual(app.session_state["query"]["phase"], "completed")
-            self.assertNotIn("hits", app.session_state["query"]["output"])
-            self.assertIn("An older answer.", [item.value for item in app.text])
-            self.assertIn("supporting passages", app.info[0].value)
+            app = self.ask(AppTest.from_function(render_app).run(), "Delay?")
+            self.assertIn("Still waiting", app.warning[0].value)
+            self.assertEqual(ui_active(app)["pending"]["event_id"], "t-1")
+            app.run()
+        send.assert_called_once()
+        self.assertFalse(app.exception)
 
-    def test_stale_answer_model_does_not_drop_new_passage_fields(self):
+    def test_waiting_reply_shows_status_and_blank_input_sends_nothing(self):
+        with (
+            patch("streamlit_app.send_event", return_value="w-1") as send,
+            patch("streamlit_app.fetch_run", return_value={"status": "Running"}),
+        ):
+            app = self.ask(AppTest.from_function(render_app).run(), "   ")
+            send.assert_not_called()
+            self.ask(app, "Delay?")
+        self.assertIn("Checking the guidance", app.status[0].label)
+        self.assertTrue(app.chat_input[0].proto.disabled)
+
+    def test_stale_answer_model_does_not_drop_passages(self):
         legacy_model = create_model(
             "LegacyAnswer",
             answer=(str, ...),
             sources=(list[str], ...),
             num_contexts=(int, ...),
         )
-        output = {
-            "answer": "A useful answer. [1]",
-            "sources": ["guide.pdf"],
-            "num_contexts": 1,
-            "hits": [
-                {
-                    "id": 1,
-                    "version": 0,
-                    "score": 0.9,
-                    "payload": {"text": "Evidence", "source": "guide.pdf"},
-                }
-            ],
-        }
         with (
             patch("streamlit_app.RAGQueryResult", legacy_model),
-            patch("streamlit_app.send_event", return_value="answer-123"),
-            patch(
-                "streamlit_app.fetch_run",
-                return_value={"status": "Completed", "output": output},
-            ),
+            patch("streamlit_app.send_event", return_value="l-1"),
+            patch("streamlit_app.fetch_run", return_value=completed()),
         ):
-            app = AppTest.from_function(render_app).run()
-            app.text_input[0].set_value("Question")
-            app.button(key="submit_query").click().run()
-            self.assertEqual(len(app.exception), 0)
-            self.assertEqual(
-                app.session_state["query"]["output"]["hits"], output["hits"]
-            )
-            self.assertIn("Evidence", [item.value for item in app.text])
+            app = self.ask(AppTest.from_function(render_app).run(), "Delay?")
+        message = ui_active(app)["messages"][-1]
+        self.assertEqual(message["output"]["hits"], ANSWER["hits"])
+        self.assertIn("Cited evidence", texts(app))
 
-    def test_saved_answer_without_hits_remains_readable(self):
-        app = AppTest.from_function(render_app)
-        app.session_state["query"] = {
-            "event_id": "older-answer",
-            "label": "Question",
-            "phase": "completed",
-            "output": {
-                "answer": "An older answer. [1]",
-                "sources": ["guide.pdf"],
-                "num_contexts": 3,
-            },
-        }
-        with (
-            patch("streamlit_app.send_event") as send,
-            patch("streamlit_app.fetch_run") as fetch,
-        ):
-            app.run()
-            self.assertEqual(len(app.exception), 0)
-            self.assertIn("An older answer. [1]", [item.value for item in app.text])
-            self.assertIn("guide.pdf", [item.value for item in app.text])
-            self.assertIn("passages", app.info[0].value)
-            send.assert_not_called()
-            fetch.assert_not_called()
+    def test_model_and_document_text_is_shown_literally(self):
+        self.assertEqual(
+            ui.escape_markdown("[x](http://e) :red[y]"),
+            r"\[x\]\(http\://e\) \:red\[y\]",
+        )
 
-    def test_upload_submission_uses_document_event_and_reports_completion(self):
-        upload = Mock()
-        upload.name = "notes.docx"
-        upload.getvalue.return_value = b"synthetic Word file"
-        output = {
-            "status": "indexed",
-            "source": "notes.docx",
-            "chunks": 2,
-            "ingested": 2,
-            "indexed": True,
-            "collection": "test",
-        }
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch("streamlit_app.UPLOAD_DIR", Path(directory)),
-            patch("streamlit_app.st.file_uploader", return_value=upload),
-            patch("streamlit_app.send_event", return_value="ingest-123") as send,
-            patch(
-                "streamlit_app.fetch_run",
-                return_value={"status": "Completed", "output": output},
-            ),
-        ):
-            app = AppTest.from_function(render_app).run()
-            send.assert_not_called()
-            app.button[0].click().run()
-            self.assertEqual(len(app.exception), 0)
-            self.assertIn("Indexed 2 chunks", app.success[0].value)
-            name, data = send.call_args.args
-            self.assertEqual(name, "rag/ingest_document")
-            self.assertEqual(
-                Path(data["path"]).read_bytes(), upload.getvalue.return_value
-            )
-            app.run()
-            send.assert_called_once()
 
-    def test_uploads_are_safe_stable_and_do_not_overwrite_changed_content(self):
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch("streamlit_app.UPLOAD_DIR", Path(directory)),
-        ):
-            first = ui.save_uploaded_document("../../guide.pdf", b"first")
-            again = ui.save_uploaded_document("guide.pdf", b"first")
-            changed = ui.save_uploaded_document("guide.pdf", b"changed")
-            word = ui.save_uploaded_document(r"C:\\fakepath\\notes.DOCX", b"word")
-            self.assertEqual(first, again)
-            self.assertNotEqual(first, changed)
-            self.assertEqual(first.read_bytes(), b"first")
-            self.assertEqual(word.name, "notes.docx")
-            for path in (first, changed, word):
-                self.assertTrue(path.is_relative_to(Path(directory).resolve()))
-            for name, content in [("file.exe", b"x"), ("empty.pdf", b"")]:
-                with self.assertRaises(ValueError):
-                    ui.save_uploaded_document(name, content)
-            with (
-                patch("streamlit_app.MAX_UPLOAD_BYTES", 1),
-                self.assertRaises(ValueError),
-            ):
-                ui.save_uploaded_document("large.pdf", b"xx")
+def ui_active(app):
+    return app.session_state["chats"][app.session_state["active_chat"]]
 
-    def test_send_uses_synchronous_client_and_returns_event_id(self):
-        client = Mock()
-        client.send_sync.return_value = ["event-123"]
-        with patch("streamlit_app.get_inngest_client", return_value=client):
-            self.assertEqual(
-                ui.send_event("rag/ingest_document", {"path": "/data/test.pdf"}),
-                "event-123",
-            )
-            event = client.send_sync.call_args.args[0]
-            self.assertEqual(event.name, "rag/ingest_document")
-            self.assertEqual(event.data, {"path": "/data/test.pdf"})
-            client.send_sync.return_value = []
-            with self.assertRaises(RuntimeError):
-                ui.send_event("rag/query_documents", {"question": "test"})
 
-    def test_fetch_run_timeout_url_encoding_and_response_validation(self):
-        for data, expected in [
-            ([], None),
-            ([{"status": "Running"}], {"status": "Running"}),
-        ]:
-            with patch(
-                "streamlit_app.urlopen",
-                return_value=io.BytesIO(json.dumps({"data": data}).encode()),
-            ) as http:
-                self.assertEqual(ui.fetch_run("a/b"), expected)
-                self.assertTrue(
-                    http.call_args.args[0].endswith("/v1/events/a%2Fb/runs")
-                )
-                self.assertEqual(http.call_args.kwargs["timeout"], 5)
-        for body in [{}, {"data": [1]}, {"data": [{}, {}]}]:
-            with patch(
-                "streamlit_app.urlopen",
-                return_value=io.BytesIO(json.dumps(body).encode()),
-            ):
-                with self.assertRaises(ValueError):
-                    ui.fetch_run("event-123")
-        with patch("streamlit_app.urlopen", side_effect=URLError("offline")):
-            with self.assertRaisesRegex(RuntimeError, "Check that Inngest"):
-                ui.fetch_run("event-123")
-
-    def test_search_result_survives_rerun_without_sending_another_event(self):
-        output = {
-            "answer": "The document explains a useful topic. [1]",
-            "sources": ["guide.pdf"],
-            "num_contexts": 1,
-            "hits": [
-                {
-                    "id": 1,
-                    "version": 0,
-                    "score": 0.9,
-                    "payload": {
-                        "text": "A useful passage",
-                        "source": "guide.pdf",
-                        "page_label": "3",
-                        "chunk_index": 0,
-                    },
-                }
-            ],
-        }
-        with (
-            patch("streamlit_app.send_event", return_value="query-123") as send,
-            patch(
-                "streamlit_app.fetch_run",
-                return_value={"status": "Completed", "output": json.dumps(output)},
-            ) as fetch,
-            patch("streamlit_app.st.fragment", wraps=ui.st.fragment) as fragment,
-        ):
-            app = AppTest.from_function(render_app).run()
-            self.assertEqual(len(app.exception), 0)
-            send.assert_not_called()
-            app.text_input[0].set_value("  What is this about?  ")
-            app.button[1].click().run()
-            self.assertEqual(len(app.exception), 0)
-            send.assert_called_once_with(
-                "rag/answer_documents", {"question": "What is this about?", "top_k": 5}
-            )
-            self.assertIn("A useful passage", [text.value for text in app.text])
-            self.assertIn(output["answer"], [text.value for text in app.text])
-            self.assertTrue(
-                any(
-                    "has not checked or changed an account or approved a refund"
-                    in item.value
-                    and "authorised account check" in item.value
-                    for item in app.caption
-                )
-            )
-            app.run()
-            send.assert_called_once()
-            fetch.assert_called_once_with("query-123")
-            self.assertIn("A useful passage", [text.value for text in app.text])
-            self.assertTrue(
-                all(
-                    call.kwargs["run_every"] is None
-                    for call in fragment.call_args_list[-2:]
-                )
-            )
-
-    def test_resume_paused_run_rechecks_same_event_without_resubmitting(self):
-        with patch("streamlit_app.send_event", return_value="query-123") as send:
-            with patch("streamlit_app.POLL_TIMEOUT_SECONDS", 0):
-                app = AppTest.from_function(render_app).run()
-                app.text_input[0].set_value("test")
-                app.button(key="submit_query").click().run()
-                self.assertEqual(app.session_state["query"]["phase"], "paused")
-            with patch(
-                "streamlit_app.fetch_run",
-                return_value={"status": "Completed", "output": {"hits": []}},
-            ) as fetch:
-                app.button(key="check_query").click().run()
-                self.assertEqual(len(app.exception), 0)
-                self.assertEqual(app.session_state["query"]["phase"], "completed")
-                fetch.assert_called_once_with("query-123")
-                send.assert_called_once()
-
-    def test_invalid_upload_gives_specific_feedback_without_sending(self):
-        upload = Mock(name="upload")
-        upload.name = "empty.pdf"
-        upload.getvalue.return_value = b""
-        with (
-            patch("streamlit_app.st.file_uploader", return_value=upload) as uploader,
-            patch("streamlit_app.send_event") as send,
-        ):
-            app = AppTest.from_function(render_app).run()
-            app.button(key="submit_ingestion").click().run()
-            self.assertIn("nonempty document", app.warning[0].value)
-            self.assertEqual(uploader.call_args.kwargs["max_upload_size"], 20)
-            send.assert_not_called()
-            self.assertEqual(len(app.exception), 0)
-
-    def test_ui_handles_blank_questions_failed_runs_and_polling_errors(self):
-        with patch("streamlit_app.send_event", return_value="query-123") as send:
-            app = AppTest.from_function(render_app).run()
-            app.button[1].click().run()
-            send.assert_not_called()
-            self.assertIn("Enter a question", app.warning[0].value)
-            with patch("streamlit_app.fetch_run", return_value={"status": "Failed"}):
-                app.text_input[0].set_value("test")
-                app.button[1].click().run()
-                self.assertIn("Run failed", app.error[0].value)
-            with patch(
-                "streamlit_app.fetch_run", side_effect=RuntimeError("Server offline")
-            ):
-                app.button[1].click().run()
-                self.assertIn("Server offline", app.warning[0].value)
-                self.assertEqual(app.session_state["query"]["phase"], "paused")
-            self.assertEqual(len(app.exception), 0)
-
-    def test_timeout_preserves_event_and_does_not_resubmit(self):
-        with (
-            patch("streamlit_app.send_event", return_value="query-123") as send,
-            patch("streamlit_app.fetch_run", return_value=None),
-            patch("streamlit_app.POLL_TIMEOUT_SECONDS", 0),
-        ):
-            app = AppTest.from_function(render_app).run()
-            app.text_input[0].set_value("test")
-            app.button[1].click().run()
-            self.assertIn("Still waiting", app.warning[0].value)
-            self.assertEqual(app.session_state["query"]["event_id"], "query-123")
-            app.run()
-            send.assert_called_once()
-            self.assertEqual(len(app.exception), 0)
+if __name__ == "__main__":
+    unittest.main()

@@ -16,8 +16,10 @@ readers and does not install or run Docling.
 
 ## First test
 
-Upload the PDF through Streamlit, click **Ingest document**, and wait for indexing.
-Then ask one of these questions with three retrieved passages:
+Copy the PDF to `data/guidance/` and run
+`uv run python -m scripts.index_guidance data/guidance/docling.pdf` (see the README).
+Then ask one of these questions in Simi. The chat retrieves five passages, so expect
+extra passages beyond the evidence listed:
 
 | Question | Evidence to look for |
 | --- | --- |
@@ -38,6 +40,6 @@ on macOS/Linux). Send this event:
 {"name": "rag/ingest_document", "data": {"path": "data/docling.pdf"}}
 ```
 
-The backend accepts direct file paths only under `data/`; the Streamlit upload
-handles that copy for you. Use one ingestion route per test to avoid indexing
+The backend accepts direct file paths only under `data/`; the indexing script
+checks that for you. Use one ingestion route per test to avoid indexing
 the same document under two source paths.

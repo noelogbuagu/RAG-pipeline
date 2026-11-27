@@ -15,8 +15,8 @@ Start with the three terminal outputs and the failed step in the
 | Old answer has no supporting passages | Ask again. Re-ingestion is unnecessary if the document was indexed successfully. Restart Streamlit if imports are stale after a code update. |
 | No extractable text | Try the included PDF or a PDF with selectable text. Scanned documents need OCR, not implemented here. |
 | Unsupported Word file | Convert legacy `.doc` files to `.docx`. |
-| Direct ingestion rejects a path | Copy the file under `data/`, or upload through Streamlit. `examples/` is not an allowed backend input path. |
-| Document exceeds a limit | Use a smaller document: uploads are capped at 20 MiB; workflows allow 256 chunks and 2 MiB per saved text result. |
+| Direct ingestion rejects a path | Copy the file under `data/` and use `scripts/index_guidance.py`. `examples/` is not an allowed backend input path. |
+| Document exceeds a limit | Use a smaller document: workflows allow 256 chunks and 2 MiB per saved text result. |
 | Answers mention an older document | Old indexed versions are retained. Try a fresh database as described in the README. |
 
 ## Inngest installation behind a company proxy

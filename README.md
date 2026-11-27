@@ -1,13 +1,14 @@
 # RAG Pipeline
 
-Upload a PDF or Word document, ask a question, and get a written answer with
-numbered references to the source passages. Built with Streamlit, Inngest,
-FastAPI, OpenAI, and local Qdrant storage.
+**Simi** is a SimpleOnline Healthcare-styled chat for advisors. Guidance is indexed
+before advisors arrive; they open the chat, ask process questions, start new chats,
+and see numbered references to the source passages. Follow-up questions are
+rewritten into standalone search questions. Built with Streamlit, Inngest, FastAPI,
+OpenAI, and local Qdrant storage.
 
-The interface is now **Advisor Answer Desk**, with standalone process questions,
-source inspection, and prompts for missing or conflicting guidance. For a fixed,
-fictional corpus and a short presentation, follow the [advisor demo guide](docs/ADVISOR_DEMO.md).
-Generic PDF/Word questions and the existing Docling example still work.
+An admin loads PDF or Word guidance with a script (step 4 below); advisors never
+upload. For a fixed, fictional corpus and a short presentation, follow the
+[advisor demo guide](docs/ADVISOR_DEMO.md).
 
 **Runs locally. No Docker, AWS account, or hosted database required.**
 You need your own OpenAI API key; embedding and answer requests incur API charges.
@@ -79,7 +80,7 @@ uv run streamlit run streamlit_app.py --server.address 127.0.0.1 --server.port 8
 
 | Service | Link | What to expect |
 | --- | --- | --- |
-| App | [localhost:8501](http://127.0.0.1:8501) | Upload and question forms |
+| App | [localhost:8501](http://127.0.0.1:8501) | The Simi chat |
 | Inngest | [localhost:8288/functions](http://127.0.0.1:8288/functions) | Ingest, Query, and Answer Documents functions |
 | Database health | [localhost:8000/health/qdrant](http://127.0.0.1:8000/health/qdrant) | `status: ok`; zero collections is normal before ingestion |
 | API docs | [localhost:8000/docs](http://127.0.0.1:8000/docs) | FastAPI documentation |
@@ -88,12 +89,19 @@ Stop each server with **Ctrl+C**. Inngest runs locally without a cloud account o
 signing key. CLI v1.49.0 was tested; the npm command fetches the current version.
 See [troubleshooting](docs/TROUBLESHOOTING.md) for startup and installation issues.
 
-### 4. Try the included PDF
+### 4. Index guidance and try the included PDF
 
-1. Open the app and select [`examples/docling.pdf`](examples/docling.pdf).
-2. Click **Ingest document** and wait for indexing to complete.
-3. Set the number of passages to **3**, enter a question, and click **Ask**.
-4. Read the answer and expand the supporting passages to check its references.
+Indexing is an admin step. Put the files under `data/` (ignored by Git), then, with
+the backend and Inngest running:
+
+```sh
+mkdir -p data/guidance && cp examples/docling.pdf data/guidance/
+uv run python -m scripts.index_guidance data/guidance/*.pdf data/guidance/*.docx
+```
+
+The script indexes one file at a time, prints the chunk count for each, and exits
+non-zero if any file fails or has no extractable text. Then open the app, ask a
+question, and open **Sources** under the answer to check its references.
 
 Try these questions:
 
@@ -103,25 +111,26 @@ Try these questions:
 - Can Docling run locally, and does it support OCR?
 
 The sample is the *Docling Technical Report*, not a dependency of this app.
-See [attribution and expected answers](examples/README.md). You can also upload
-your own PDF or `.docx` (up to 20 MiB). Convert legacy `.doc` files to `.docx` first.
+See [attribution and expected answers](examples/README.md). You can index your own
+PDF or `.docx` the same way. Convert legacy `.doc` files to `.docx` first.
 This app extracts text; scanned PDFs need OCR, which is not implemented.
 
-After successful ingestion, ask more questions without uploading again. Indexed
-content persists in `qdrant_storage/` across restarts.
+Indexed content persists in `qdrant_storage/` across restarts. The sample PDF is
+general material, so a primary-source setting is not needed for it.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    U[Streamlit upload] --> I[Inngest workflow]
+    S[Admin indexing script] --> I[Inngest ingest workflow]
     I --> L[Extract and chunk text]
     L --> E[OpenAI embeddings]
     E --> D[(Local Qdrant)]
-    Q[Streamlit question] --> R[Embed question and retrieve passages]
+    Q[Advisor message in Simi] --> W[Rewrite follow-up as a standalone question]
+    W --> R[Embed question and retrieve passages]
     D --> R
     R --> A[OpenAI written answer]
-    A --> C[Answer and source passages]
+    A --> C[Answer and source passages in the chat]
 ```
 
 FastAPI hosts the Inngest functions and owns one database connection. Inngest
@@ -136,7 +145,7 @@ transitive dependencies, are recorded in `uv.lock`.
 
 | Package | Role |
 | --- | --- |
-| `streamlit` | Uploads, questions, progress, answers, and supporting passages |
+| `streamlit` | Chat, progress, answers, and supporting passages |
 | `fastapi`, `uvicorn` | HTTP application and development server |
 | `inngest` | Event-triggered workflows, saved steps, and retries |
 | `openai` | Embeddings and written answers |
@@ -157,6 +166,7 @@ The Inngest CLI is installed separately through `npx`; it is not the Python
 | --- | --- |
 | `OPENAI_API_KEY` | Required for ingestion and questions |
 | `OPENAI_ANSWER_MODEL` | `gpt-5.4-mini`; changes answer generation only |
+| `OPENAI_REWRITE_MODEL` | `gpt-5.4-mini`; rewrites follow-ups into standalone questions |
 | `INNGEST_DEV` | `1` for this local setup |
 | `INNGEST_DEV_SERVER_URL` | `http://127.0.0.1:8288`; UI event/status address |
 | `RAG_CORPUS_LABEL` | Presenter-supplied document-set label; defaults to unverified |
@@ -165,12 +175,18 @@ The Inngest CLI is installed separately through `npx`; it is not the Python
 | `QDRANT_URL` | Optional server URL; overrides local storage mode |
 | `QDRANT_API_KEY` | Optional credentials for a Qdrant server |
 
-Restart the services after configuration changes. Uploaded files live under
-`data/uploads/`. `.env`, `data/`, `qdrant_storage/`, and Streamlit secrets are ignored
-by Git. The deliberately shared PDF is kept separately in `examples/`.
+Restart the services after configuration changes. Guidance files live under
+`data/`. `.env`, `data/`, `qdrant_storage/`, and Streamlit secrets are ignored
+by Git. The deliberately shared PDF is kept separately in `examples/`. Chats are
+held in the browser session only; refreshing the page clears them.
+
+The look comes from `.streamlit/config.toml` (colours and fonts from the public
+SimpleOnline Healthcare site). The logo is loaded from that site's CDN, not stored
+in this repository.
 
 Document text and questions are sent to OpenAI for embeddings; selected passages
-and questions are sent for answer generation. Use material you are permitted to
+and questions are sent for answer generation. For a follow-up, up to six earlier
+chat messages (including Simi's earlier answers) are also sent to the rewrite model. Use material you are permitted to
 send. Inngest also retains workflow inputs and outputs locally. These services
 are for local development and do not provide authentication for public hosting.
 
@@ -183,11 +199,14 @@ contains the ready-to-run project.
 
 | File | Responsibility |
 | --- | --- |
-| `streamlit_app.py` | User interface and run polling |
+| `streamlit_app.py` | Simi chat interface, session chats, and run polling |
+| `workflow_client.py` | Send Inngest events and read run results (UI and scripts) |
+| `scripts/index_guidance.py` | Admin script that indexes PDF/Word guidance |
+| `.streamlit/config.toml` | SimpleOnline Healthcare theme |
 | `main.py` | FastAPI lifecycle and Inngest workflows |
 | `data_loader.py` | Extraction, chunk sizes, and embedding settings |
 | `vector_db.py` | Collection management, storage, and search |
-| `answer_generator.py` | Answer prompt, model call, and citation checks |
+| `answer_generator.py` | Follow-up rewrite, answer prompt, model call, and citation checks |
 | `custom_types.py` | Shared Pydantic data contracts |
 | `tests/` | Automated tests with mocked external API calls |
 
@@ -209,6 +228,8 @@ collection. Changing only the answer model does not.
 ## Current limits
 
 - One backend process owns local Qdrant; do not use multiple Uvicorn workers.
+- Answers appear whole after the workflow finishes (often tens of seconds); there
+  is no word-by-word streaming. Chats are not saved and there is no sign-in.
 - No OCR, document deletion UI, or automatic cleanup of old document versions.
 - Ingestion allows up to 256 chunks and 2 MiB of saved text per step. A failed run
   can leave successfully indexed batches behind.

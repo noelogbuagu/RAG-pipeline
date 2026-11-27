@@ -18,9 +18,10 @@ from inngest.experimental import ai  # noqa: F401 - Reserved for future AI steps
 from pydantic import ValidationError
 from qdrant_client.models import PointStruct
 
-from answer_generator import generate_answer
+from answer_generator import generate_answer, rewrite_question
 from custom_types import (
     DocumentChunk,
+    RAGAnswerRequest,
     RAGChunkAndSrc,
     RAGDocumentInfo,
     RAGIngestResult,
@@ -237,13 +238,16 @@ def rag_ingest_document(ctx: inngest.ContextSync) -> RAGIngestResult:
     )
 
 
-def validate_query(data: dict[str, object]) -> RAGSearchRequest:
+def _validated_request[T: RAGSearchRequest](
+    data: dict[str, object], model: type[T]
+) -> T:
     """Check query inputs and storage compatibility before paying for embeddings."""
     try:
-        query = RAGSearchRequest.model_validate(data)
+        query = model.model_validate(data)
     except ValidationError as exc:
         raise inngest.NonRetriableError(
-            "Provide a nonblank question (up to 2000 characters) and top_k as an integer from 1 to 20"
+            "Provide a nonblank question (up to 2000 characters), top_k as an integer "
+            "from 1 to 20, and at most 6 earlier chat turns"
         ) from exc
     try:
         app.state.vector_db.validate_collection(COLLECTION_NAME, EMBED_DIM)
@@ -254,6 +258,16 @@ def validate_query(data: dict[str, object]) -> RAGSearchRequest:
     return query
 
 
+def validate_query(data: dict[str, object]) -> RAGSearchRequest:
+    """Validate a retrieval-only request."""
+    return _validated_request(data, RAGSearchRequest)
+
+
+def validate_answer_request(data: dict[str, object]) -> RAGAnswerRequest:
+    """Validate a chat question and its bounded window of earlier turns."""
+    return _validated_request(data, RAGAnswerRequest)
+
+
 def search_documents(vectors: list[list[float]], top_k: int) -> RAGSearchResult:
     """Search using one question embedding, retaining ranked payloads and scores."""
     if len(vectors) != 1 or len(vectors[0]) != EMBED_DIM:
@@ -262,23 +276,19 @@ def search_documents(vectors: list[list[float]], top_k: int) -> RAGSearchResult:
 
 
 def retrieve_documents(
-    ctx: inngest.ContextSync,
-) -> tuple[RAGSearchRequest, RAGSearchResult]:
+    ctx: inngest.ContextSync, search_text: str, top_k: int
+) -> RAGSearchResult:
     """Share the same durable retrieval steps between search and written answers."""
-    query = ctx.step.run(
-        "validate-query", validate_query, ctx.event.data, output_type=RAGSearchRequest
-    )
     vectors = ctx.step.run(
-        "embed-query", embed_texts, [query.question], output_type=list[list[float]]
+        "embed-query", embed_texts, [search_text], output_type=list[list[float]]
     )
-    retrieved = ctx.step.run(
+    return ctx.step.run(
         "search-qdrant",
         search_documents,
         vectors,
-        query.top_k,
+        top_k,
         output_type=RAGSearchResult,
     )
-    return query, retrieved
 
 
 @inngest_client.create_function(
@@ -289,8 +299,10 @@ def retrieve_documents(
 )
 def rag_query_documents(ctx: inngest.ContextSync) -> RAGSearchResult:
     """Retain the retrieval-only workflow for inspecting search quality."""
-    _, retrieved = retrieve_documents(ctx)
-    return retrieved
+    query = ctx.step.run(
+        "validate-query", validate_query, ctx.event.data, output_type=RAGSearchRequest
+    )
+    return retrieve_documents(ctx, query.question, query.top_k)
 
 
 @inngest_client.create_function(
@@ -300,15 +312,30 @@ def rag_query_documents(ctx: inngest.ContextSync) -> RAGSearchResult:
     concurrency=[inngest.Concurrency(limit=1)],
 )
 def rag_answer_documents(ctx: inngest.ContextSync) -> RAGQueryResult:
-    """Retrieve evidence, then generate a cited answer in its own retryable step."""
-    query, retrieved = retrieve_documents(ctx)
-    return ctx.step.run(
+    """Make a follow-up standalone, retrieve evidence, then write a cited answer."""
+    query = ctx.step.run(
+        "validate-query",
+        validate_answer_request,
+        ctx.event.data,
+        output_type=RAGAnswerRequest,
+    )
+    # Earlier turns only shape the search wording; they are never answer evidence.
+    search_question = ctx.step.run(
+        "rewrite-question",
+        rewrite_question,
+        query.question,
+        query.history,
+        output_type=str,
+    )
+    retrieved = retrieve_documents(ctx, search_question, query.top_k)
+    answer = ctx.step.run(
         "generate-answer",
         generate_answer,
-        query.question,
+        search_question,
         retrieved,
         output_type=RAGQueryResult,
     )
+    return answer.model_copy(update={"search_question": search_question})
 
 
 @asynccontextmanager
