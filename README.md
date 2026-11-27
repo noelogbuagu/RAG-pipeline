@@ -160,6 +160,7 @@ The Inngest CLI is installed separately through `npx`; it is not the Python
 | `INNGEST_DEV` | `1` for this local setup |
 | `INNGEST_DEV_SERVER_URL` | `http://127.0.0.1:8288`; UI event/status address |
 | `RAG_CORPUS_LABEL` | Presenter-supplied document-set label; defaults to unverified |
+| `RAG_PRIMARY_DOCUMENT_SHA256` | Optional fingerprint of the owner-designated primary document; flags unresolved differences and missing primary evidence |
 | `QDRANT_PATH` | `qdrant_storage`; relative to the project root |
 | `QDRANT_URL` | Optional server URL; overrides local storage mode |
 | `QDRANT_API_KEY` | Optional credentials for a Qdrant server |

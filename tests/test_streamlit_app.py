@@ -21,6 +21,20 @@ def render_app():
 
 
 class StreamlitAppTests(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict("os.environ", {"RAG_PRIMARY_DOCUMENT_SHA256": ""})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_primary_document_configuration_is_visible(self):
+        with patch.dict("os.environ", {"RAG_PRIMARY_DOCUMENT_SHA256": "a" * 64}):
+            app = AppTest.from_function(render_app).run()
+        self.assertTrue(
+            any("A primary document is configured" in c.value for c in app.caption)
+        )
+        self.assertFalse(app.exception)
+        self.assertEqual(app.number_input(key="top_k").value, 20)
+
     def test_event_run_summary_is_resolved_to_authoritative_run_details(self):
         summary = {"run_id": "run/123", "status": "Completed", "ended_at": None}
         detail = {"run_id": "run/123", "status": "Running", "ended_at": None}

@@ -290,6 +290,11 @@ def main() -> None:
         st.caption(
             "Presenter-supplied label. Verify the corpus checklist and successful indexing of every document."
         )
+        if os.getenv("RAG_PRIMARY_DOCUMENT_SHA256", "").strip():
+            st.caption(
+                "A primary document is configured. Answers use its retrieved passages first "
+                "and flag unresolved differences; primary status does not make draft terms final."
+            )
     st.caption(
         "Each question stands alone. General guidance only: no account lookup or actions. "
         "Use fictional material until the model route is approved for internal guidance; do not enter patient details."
@@ -314,8 +319,8 @@ def main() -> None:
     with st.form("query_form"):
         st.subheader("Ask an advisor question")
         st.caption(
-            "Fictional demo examples: How do I change an Example Club plan label? "
-            "What cancellation fee should I quote? When does a label change take effect?"
+            "Example questions: How can someone delay their next order? "
+            "What cancellation conditions apply? Which details need clarification?"
         )
         question = st.text_input(
             "Your question",
@@ -327,10 +332,10 @@ def main() -> None:
             "Maximum passages",
             min_value=1,
             max_value=20,
-            value=5,
+            value=20 if os.getenv("RAG_PRIMARY_DOCUMENT_SHA256", "").strip() else 5,
             step=1,
             key="top_k",
-            help="Return up to this many chunks, ranked by similarity.",
+            help="Return up to this many chunks, ranked by similarity. A configured primary source defaults to 20 to help compare guidance; relevant passages may still be missed.",
         )
         query = st.form_submit_button(
             "Ask",

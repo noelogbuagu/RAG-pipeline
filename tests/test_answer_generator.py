@@ -16,6 +16,9 @@ from test_ingestion import SavedSteps
 
 class AnswerGeneratorTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict("os.environ", {"RAG_PRIMARY_DOCUMENT_SHA256": ""})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.retrieved = RAGSearchResult(
             hits=[
                 ScoredPoint(
@@ -107,6 +110,44 @@ class AnswerGeneratorTests(unittest.TestCase):
             self.assertEqual(result.sources, [])
         result = answer_generator.generate_answer("Question", RAGSearchResult(hits=[]))
         self.assertIn("couldn't find usable passages", result.answer)
+        self.openai.assert_not_called()
+
+    def test_primary_identity_uses_fingerprint_and_keeps_citation_order(self):
+        self.retrieved.hits[0].payload["document_sha256"] = "b" * 64
+        self.retrieved.hits[0].payload["text"] = "I am the primary source."
+        self.retrieved.hits[1].payload["document_sha256"] = "a" * 64
+        with patch.dict("os.environ", {"RAG_PRIMARY_DOCUMENT_SHA256": "A" * 64}):
+            result = answer_generator.generate_answer("Question", self.retrieved)
+        args = self.client.responses.create.call_args.kwargs
+        self.assertIn("primary source passage numbers: [2]", args["instructions"])
+        self.assertNotIn("I am the primary source.", args["instructions"])
+        self.assertEqual(result.hits, self.retrieved.hits)
+        self.assertEqual(
+            [p["number"] for p in json.loads(args["input"])["passages"]], [1, 2]
+        )
+
+    def test_primary_omitted_by_context_budget_is_not_claimed_as_retrieved(self):
+        self.retrieved.hits[0].payload.update(document_sha256="a" * 64, text="x" * 100)
+        self.client.responses.create.return_value.output_text = (
+            "Secondary guidance. [1]"
+        )
+        with (
+            patch.dict("os.environ", {"RAG_PRIMARY_DOCUMENT_SHA256": "a" * 64}),
+            patch("answer_generator.MAX_CONTEXT_CHARACTERS", 30),
+        ):
+            result = answer_generator.generate_answer("Question", self.retrieved)
+        self.assertIn(
+            "primary source passage numbers: []",
+            self.client.responses.create.call_args.kwargs["instructions"],
+        )
+        self.assertEqual([h.id for h in result.hits], [2])
+
+    def test_invalid_primary_fingerprint_fails_before_api(self):
+        with (
+            patch.dict("os.environ", {"RAG_PRIMARY_DOCUMENT_SHA256": "guide.pdf"}),
+            self.assertRaisesRegex(ValueError, "SHA-256"),
+        ):
+            answer_generator.generate_answer("Question", self.retrieved)
         self.openai.assert_not_called()
 
     def test_context_budget_renumbers_only_passages_actually_sent(self):

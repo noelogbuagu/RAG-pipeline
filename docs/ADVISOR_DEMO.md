@@ -17,7 +17,7 @@ This capability statement is rendered by the app rather than left to model wordi
    Leave the previous database intact. For the first rehearsal, start it with:
 
    ```sh
-   QDRANT_URL='' QDRANT_PATH=qdrant_storage/advisor-fictional-20261127-v1 \
+   RAG_PRIMARY_DOCUMENT_SHA256='' QDRANT_URL='' QDRANT_PATH=qdrant_storage/advisor-fictional-20261127-v1 \
      uv run uvicorn main:app --host 127.0.0.1 --port 8000
    ```
 
@@ -27,7 +27,7 @@ This capability statement is rendered by the app rather than left to model wordi
 3. Start Inngest as in the README. Start the interface with a descriptive label:
 
    ```sh
-   RAG_CORPUS_LABEL='FICTIONAL Example Club demo v1 — five test documents, not business policy' \
+   RAG_PRIMARY_DOCUMENT_SHA256='' RAG_CORPUS_LABEL='FICTIONAL Example Club demo v1 — five test documents, not business policy' \
      uv run streamlit run streamlit_app.py --server.address 127.0.0.1 --server.port 8501
    ```
 
@@ -91,6 +91,25 @@ First confirm that the selected documents may use the configured model route.
 Then prepare a separate database and a reviewed checklist, with five real
 questions and expected answers. Do not enter patient records. Access to a document
 does not establish permission to send it to a model provider.
+
+When the owner designates a primary document, set `RAG_PRIMARY_DOCUMENT_SHA256`
+to its SHA-256 fingerprint and restart both backend and Streamlit. The backend
+identifies matching passages from ingestion metadata, not from document text or
+filenames. It tells the model to use those passages first while flagging unresolved
+differences, internal inconsistencies and missing terms. A primary designation is
+not approval of every statement in a draft. If no matching passage is retrieved,
+the answer must disclose that and treat secondary guidance as provisional. This is
+a generation instruction, not a guarantee that retrieval finds all relevant evidence.
+With a primary document configured, the UI defaults to 20 passages to allow a wider
+comparison. API callers still choose `top_k` explicitly (default 5). More context
+increases model input cost and can add irrelevant passages; check actual retrieval
+and answers rather than treating a higher limit as proof of completeness.
+Clear this setting explicitly when returning to the fictional corpus.
+
+The current loader extracts text only. Image-based price tables and Word comments
+are not indexed; PDF page labels are preserved but DOCX page numbers are unavailable.
+Record these gaps in the corpus checklist and obtain a reviewed text/table source
+before relying on answers that require those details.
 
 There is no automatic document replacement, corpus readiness gate, access control,
 or factual verifier. Citation bounds are checked, but supporting meaning still

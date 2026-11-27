@@ -918,3 +918,91 @@ remains a later stretch after the core rehearsal passes.
 
 Polling reference: [Inngest run status and output](https://www.inngest.com/docs/examples/fetch-run-status-and-output),
 checked against the local individual-run response during diagnosis.
+
+## 27. Rehearse an owner-approved internal corpus with a primary source
+
+**Date:** 27 November 2026 · **Status:** Indexed and rehearsed; source gaps remain
+
+The owner approved the configured OpenAI API route for three supplied internal
+documents and designated one FAQ as primary, with unresolved differences still
+flagged. Private filenames, contents, source fingerprints, detailed review and
+live outputs remain in ignored local files. They are not public example fixtures.
+
+Added optional `RAG_PRIMARY_DOCUMENT_SHA256` configuration. `answer_generator.py`
+validates the fingerprint and identifies primary passages using ingestion metadata
+after context filtering, preserving citation order. Source text cannot designate
+itself primary. The prompt distinguishes primary guidance, provisional secondary
+guidance, internal contradictions and missing terms. This remains a model
+instruction rather than an automated factual verifier. The UI explains primary
+status, uses generic process questions, and defaults to 20 passages when a primary
+document is configured; callers without that setting retain the earlier defaults.
+
+Prepared a separate local database and ingested all three originals through the
+existing Inngest workflows: 111 text chunks. A direct database inventory verified
+all counts, source paths and document hashes, with no fictional sources mixed in.
+The earlier fictional database remains intact. `.env` selects the new local
+database, source fingerprint and presenter label without changing the API key.
+The public demo guide explains clearing primary configuration when switching back.
+
+Local extraction and targeted rendering found image-only table content absent from
+the text index and Word comments absent from ordinary extraction. These gaps are
+recorded in the private checklist and visible corpus label. No OCR, new dependency,
+automatic source replacement or policy rewriting was introduced.
+
+Live trials with five passages missed important primary evidence. Retrieval-only
+checks found relevant detail as low as rank 14 for a test question, motivating the
+20-passage rehearsal setting. Wider context improved coverage but the smaller
+answer model still misattributed a secondary claim to the primary document.
+An identical-evidence check with `gpt-5.4` correctly separated the sources and
+left applicability unresolved, so the local answer-model setting was changed to
+`gpt-5.4`; the repository default remains unchanged. More passages increase input
+cost and do not guarantee complete evidence or correct answers.
+
+All 55 local tests passed, including fingerprint validation, false primary claims,
+context-budget omission and UI configuration. Ruff lint/format and whitespace
+checks passed again after the final prompt changes. Ran eight real-corpus questions
+through Inngest with `gpt-5.4` and 20 passages, then repeated three affected cases
+after refining internal-conflict handling, missing-price wording and directing
+account checks to approved systems rather than requesting patient records here.
+The samples covered supported steps and a paraphrase, cross-source and internal
+conflicts, missing terms, cancellation routes, individual-account boundaries and
+unextractable pricing. Reviewed citations and saved all outputs privately.
+
+The supported-process samples recovered the needed conditions; the conflict
+samples exposed the differing rules and requested clarification. Missing terms
+and exact pricing were left unresolved. The pricing sample still repeated a nearby
+overview price with a caveat, despite the instruction to omit unrelated figures;
+pricing remains unsuitable for this demonstration. Some samples also add unnecessary
+qualifications or use imprecise source-group labels. This is sampled semantic review,
+not eight automated factual passes or production acceptance.
+
+Verified a live conflict question in the browser, the active corpus label, the
+20-passage setting, citations and the fixed no-account-action note. Saved a private
+screenshot and rehearsal guide. The app remains running locally. No private sources
+or outputs were published.
+
+## 28. Prepare the Cortex continuation and publish the code checkpoint
+
+**Date:** 27 November 2026 · **Status:** Handoff prepared; Snowflake work remains planned
+
+The owner requested committing and pushing the current work and intends to continue
+developing the Streamlit app in Cortex. Added `docs/CORTEX_HANDOFF.md`, adapting the
+requested handoff skill to that recipient. It points to existing architecture,
+rehearsal and private validation artifacts rather than copying private policy
+content. It records the source-precedence decision, tested behavior, model/retrieval
+limits and checks the next agent must preserve. No background agent was launched.
+
+The handoff distinguishes continuing UI development from hosting in Snowflake or
+replacing retrieval and generation with Cortex services. Consulted Snowflake's
+official runtime and external-access documentation and linked both in the handoff.
+The target account and runtime have not been inspected; no Snowflake deployment,
+data transfer or backend migration has been performed. Runtime compatibility,
+durable storage and the existing localhost/shared-file assumptions must be resolved
+if hosted deployment is selected.
+
+Prepared the public code, configuration example, tests and documentation together
+on `advisor-answer-desk` for the requested commit and push. All 55 automated tests
+passed again before the commit, as did whitespace checks. The live validation in
+milestone 27 remains the semantic evidence; handoff preparation changes documentation
+only. Credentials, internal source files,
+database contents and private evidence remain ignored and excluded from the commit.
