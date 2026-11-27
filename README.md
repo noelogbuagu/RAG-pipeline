@@ -4,6 +4,11 @@ Upload a PDF or Word document, ask a question, and get a written answer with
 numbered references to the source passages. Built with Streamlit, Inngest,
 FastAPI, OpenAI, and local Qdrant storage.
 
+The interface is now **Advisor Answer Desk**, with standalone process questions,
+source inspection, and prompts for missing or conflicting guidance. For a fixed,
+fictional corpus and a short presentation, follow the [advisor demo guide](docs/ADVISOR_DEMO.md).
+Generic PDF/Word questions and the existing Docling example still work.
+
 **Runs locally. No Docker, AWS account, or hosted database required.**
 You need your own OpenAI API key; embedding and answer requests incur API charges.
 
@@ -154,6 +159,7 @@ The Inngest CLI is installed separately through `npx`; it is not the Python
 | `OPENAI_ANSWER_MODEL` | `gpt-5.4-mini`; changes answer generation only |
 | `INNGEST_DEV` | `1` for this local setup |
 | `INNGEST_DEV_SERVER_URL` | `http://127.0.0.1:8288`; UI event/status address |
+| `RAG_CORPUS_LABEL` | Presenter-supplied document-set label; defaults to unverified |
 | `QDRANT_PATH` | `qdrant_storage`; relative to the project root |
 | `QDRANT_URL` | Optional server URL; overrides local storage mode |
 | `QDRANT_API_KEY` | Optional credentials for a Qdrant server |

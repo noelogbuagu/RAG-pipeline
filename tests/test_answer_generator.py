@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -47,6 +48,36 @@ class AnswerGeneratorTests(unittest.TestCase):
         self.openai = self.constructor.start()
         self.addCleanup(self.constructor.stop)
         self.openai.return_value.__enter__.return_value = self.client
+
+    def test_fictional_scenarios_preserve_question_and_ordered_evidence(self):
+        fixture = json.loads(
+            (
+                Path(__file__).resolve().parents[1] / "examples/advisor-demo-cases.json"
+            ).read_text()
+        )
+        passages = {passage["id"]: passage for passage in fixture["passages"]}
+        self.client.responses.create.return_value.output_text = (
+            "Fictional response. [1]"
+        )
+        for case in fixture["cases"]:
+            with self.subTest(case=case["id"]):
+                evidence = [passages[key] for key in case["passage_ids"]]
+                retrieved = RAGSearchResult(
+                    hits=[
+                        ScoredPoint(id=index, version=0, score=1.0, payload=passage)
+                        for index, passage in enumerate(evidence, start=1)
+                    ]
+                )
+                result = answer_generator.generate_answer(case["question"], retrieved)
+                sent = json.loads(
+                    self.client.responses.create.call_args.kwargs["input"]
+                )
+                self.assertEqual(sent["question"], case["question"])
+                self.assertEqual(
+                    [p["text"] for p in sent["passages"]], [p["text"] for p in evidence]
+                )
+                self.assertEqual(result.hits, retrieved.hits)
+                self.assertEqual(result.sources, [p["source"] for p in evidence])
 
     def test_answer_keeps_citation_order_and_uses_bounded_responses_request(self):
         with patch.dict("os.environ", {"OPENAI_ANSWER_MODEL": "configured-model"}):

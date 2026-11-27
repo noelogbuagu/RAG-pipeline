@@ -831,3 +831,90 @@ with a serialized chunk result of 58,862 bytes, within workflow limits. The copi
 PDF's checksum matches the supplied file. No OpenAI requests or production
 deployment were performed; live credentials and cross-platform setup still need
 testing in each user's environment.
+
+## 26. Tailor a fixed-corpus advisor demonstration
+
+**Date:** 27 November 2026 · **Status:** Implemented and rehearsed with fictional guidance
+
+Created `advisor-answer-desk` from clean `main`. Reused the existing Streamlit,
+FastAPI, Inngest, OpenAI, and Qdrant pipeline without changing workflow contracts
+or adding dependencies. The interface now introduces standalone advisor questions,
+shows a presenter-supplied corpus label (`RAG_CORPUS_LABEL`), and keeps document
+preparation in an expandable presenter panel. Sources, safe text rendering,
+legacy answers, and run inspection remain available. The label is not an automatic
+readiness check: the presenter must verify every document before the demonstration.
+
+Expanded `answer_generator.py` instructions to preserve conditions, explain both
+sides of conflicting guidance, propose specific clarification questions for gaps,
+and separate general guidance from individual account decisions. The app has no
+account access or action tools. Fictional passages must remain labelled fictional.
+Existing input boundaries, context limits, retries, and citation bounds remain;
+these structural checks do not prove factual correctness or injection resistance.
+Live samples exposed excessive real-policy caveats, an ambiguous eligibility "No",
+and one answer that dropped agreed steps when activation timing conflicted. Refined
+the instructions to answer supported parts first, separate the disputed details,
+and avoid individual eligibility decisions. A fixed UI note beneath every answer
+states that the app has not checked/changed accounts or approved refunds and that
+eligibility requires an authorised account check. This invariant is displayed even
+when generated prose omits it; the app does not rely on prompt compliance for it.
+
+Fixed two result-display problems. Submitting another question now clears its
+previous answer before network work, so a submission failure cannot leave a stale
+answer below the new question. Preparing another document also clears that answer.
+A real Inngest v1.49.0 rehearsal exposed event-run summaries reporting `Completed`
+without output while the individual run was still `Running`. `fetch_run` now
+resolves such summaries through `/v1/runs/{run_id}`, checks the returned identity,
+and preserves bounded requests/error handling. Missing completed output produces
+a clear paused state. A regression test failed on the observed discrepancy before
+the fix; live checks subsequently distinguished running, failed, and completed
+no-text workflows. No model call is needed for the latter two checks.
+
+Added six fictional acceptance scenarios in `examples/advisor-demo-cases.json`
+and `scripts/create_advisor_demo.py`, adapting the earlier standard-library DOCX
+fixture pattern. It creates five uploadable files under ignored `data/` and leaves
+existing files untouched. Real extraction confirms one complete chunk per source.
+Rendered and inspected all five single-page fixtures. The conflict pair has no
+effective dates or precedence; the adversarial passage is deliberately not policy.
+
+`docs/ADVISOR_DEMO.md` records preparation, checksums, currentness/scope notes,
+complete indexing, frozen-corpus rehearsal, and switching to a fresh database.
+Explicit `QDRANT_URL=''` prevents `.env` from overriding local isolation. A separate
+`qdrant_storage/advisor-fictional-20261127-v1` database was selected; earlier storage
+was preserved. Private planning files and diagnostic evidence stay under ignored
+`data/`; no private guidance is in tracked fixtures or documentation.
+
+All 51 automated tests passed with `python -m unittest discover -s tests -q` in
+the project environment. Ruff lint/format and whitespace checks passed. The local
+backend, Streamlit, and Inngest services started, and the UI was inspected in a
+browser. The first live fictional ingestion returned HTTP 401. After the owner
+updated the local credential, restarted the backend and successfully indexed all
+five selected documents. Retrieval with a limit of 20 returned exactly five chunks,
+with precisely the selected source paths and SHA-256 values; a repeat upload did
+not add a duplicate. The checklist, run IDs, and outputs are saved under ignored
+`data/advisor-demo/`.
+
+Ran all six cases with the configured `gpt-5.4-mini` live model against both their
+specified evidence and actual `text-embedding-3-large`/Qdrant retrieval through
+Inngest. Repeated the affected checks while refining instructions. Reviewed the
+latest user-facing results for portal/review/confirmation steps, paraphrase
+consistency, absent fees, both conflicting sources, rejection of planted policy,
+and inability to decide individual eligibility. Account-action limitations are
+also enforced by the fixed presentation note. These are sampled semantic reviews,
+not a guarantee of model behavior or an automated factual verifier. The conflict
+case retrieved both sources, but this five-chunk corpus fits entirely within the
+default top-five result set; large-corpus recall remains untested.
+
+Browser rehearsal covered a successful upload, no-text feedback, supported answers,
+missing guidance, opening the two conflicting source passages, and the fixed
+account-limitations note. Saved screenshots locally. The full 51-test suite,
+including failure/timeout/retry and legacy-result cases, passed after the final UI
+change. Real guidance and advisor review remain pending and require an approved
+model route. The fictional app is running locally for continued rehearsal.
+
+After rehearsal, the owner requested a commit and push on the feature branch.
+No deployment, external messages, internal-document ingestion, automatic document
+replacement, or GitHub-derived guidance was performed. The optional FAQ draft
+remains a later stretch after the core rehearsal passes.
+
+Polling reference: [Inngest run status and output](https://www.inngest.com/docs/examples/fetch-run-status-and-output),
+checked against the local individual-run response during diagnosis.

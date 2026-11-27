@@ -99,7 +99,23 @@ def fetch_run(event_id: str) -> dict | None:
         return None
     if not isinstance(runs[0], dict):
         raise ValueError("Inngest returned an invalid run.")
-    return runs[0]
+    run = runs[0]
+    # Local event summaries can say Completed before a run ends and omit output.
+    run_id = run.get("run_id")
+    if "output" not in run and isinstance(run_id, str) and run_id:
+        try:
+            with urlopen(
+                f"{dev_server_url()}/v1/runs/{quote(run_id, safe='')}", timeout=5
+            ) as response:
+                detail = json.load(response)
+        except (URLError, TimeoutError, OSError, ValueError) as exc:
+            raise RuntimeError(
+                "Could not read run details. Check that Inngest is running."
+            ) from exc
+        run = detail.get("data") if isinstance(detail, dict) else None
+        if not isinstance(run, dict) or run.get("run_id") != run_id:
+            raise ValueError("Inngest returned invalid run details.")
+    return run
 
 
 def track_event(kind: str, event_id: str, label: str) -> None:
@@ -121,7 +137,7 @@ def display_output(kind: str, output: dict) -> None:
             st.warning("No extractable text was found. Scanned PDFs may need OCR.")
         else:
             st.success(
-                f"Indexed {result.ingested} chunks. You can now search your documents."
+                f"Indexed {result.ingested} chunks. Confirm every selected document is indexed before asking questions."
             )
         return
     if "answer" in output:
@@ -131,6 +147,10 @@ def display_output(kind: str, output: dict) -> None:
         )
         st.subheader("Answer")
         st.text(answer.answer)
+        st.caption(
+            "This app has not checked or changed an account or approved a refund. "
+            "Individual eligibility requires an authorised account check against the applicable criteria."
+        )
         if "hits" not in output:
             if answer.sources:
                 st.subheader("Sources")
@@ -186,6 +206,10 @@ def display_run(kind: str) -> None:
                 job["status"] = run.get("status", "Unknown")
                 if job["status"] == "Completed":
                     output = run.get("output")
+                    if output is None:
+                        raise RuntimeError(
+                            "The run reports completion but has no result. Check its output in Inngest before retrying."
+                        )
                     if isinstance(output, str):
                         output = json.loads(output)
                     # A session may still be tracking a retrieval-only run from before reload.
@@ -247,24 +271,31 @@ def display_tracked_run(kind: str) -> None:
 def main() -> None:
     """Build the local UI without importing main.py or opening Qdrant storage."""
     st.set_page_config(
-        page_title="RAG Documents",
+        page_title="Advisor Answer Desk",
         page_icon=":material/find_in_page:",
         layout="centered",
     )
     for kind in ("ingestion", "query"):
         st.session_state.setdefault(kind, None)
-    st.title("Ask your documents")
+    st.title("Advisor Answer Desk")
     st.caption(
-        "Upload PDF or Word documents, then ask a question and check the passages behind the answer."
+        "Find process guidance, check its sources, and see what needs clarification."
     )
-    st.link_button(
-        "Open Inngest dashboard",
-        f"{dev_server_url()}/functions",
-        icon=":material/open_in_new:",
+    with st.container(border=True):
+        st.markdown("**Document set**")
+        st.text(
+            os.getenv("RAG_CORPUS_LABEL")
+            or "Unverified — confirm the selected documents before use"
+        )
+        st.caption(
+            "Presenter-supplied label. Verify the corpus checklist and successful indexing of every document."
+        )
+    st.caption(
+        "Each question stands alone. General guidance only: no account lookup or actions. "
+        "Use fictional material until the model route is approved for internal guidance; do not enter patient details."
     )
 
-    with st.form("ingest_form"):
-        st.subheader("1. Ingest a document")
+    with st.expander("Prepare guidance · presenter controls"), st.form("ingest_form"):
         uploaded = st.file_uploader(
             "Choose a PDF or Word document (up to 20 MiB)",
             type=["pdf", "docx"],
@@ -281,12 +312,16 @@ def main() -> None:
     ingestion_output = st.container()
 
     with st.form("query_form"):
-        st.subheader("2. Ask a question")
+        st.subheader("Ask an advisor question")
+        st.caption(
+            "Fictional demo examples: How do I change an Example Club plan label? "
+            "What cancellation fee should I quote? When does a label change take effect?"
+        )
         question = st.text_input(
             "Your question",
             max_chars=2000,
             key="question",
-            placeholder="What are the main findings?",
+            placeholder="What does the guidance say, and which conditions apply?",
         )
         top_k = st.number_input(
             "Maximum passages",
@@ -308,6 +343,8 @@ def main() -> None:
 
     # Render both forms first so a slow network call does not hide the search controls.
     if ingest:
+        st.session_state["ingestion"] = None
+        st.session_state["query"] = None
         if uploaded is None:
             ingestion_output.warning("Choose a document first.")
         else:
@@ -332,6 +369,8 @@ def main() -> None:
                         "Could not submit the document. Check the Inngest server and dashboard before retrying if delivery is uncertain."
                     )
     if query:
+        # A failed submission must not leave the previous answer under the new question.
+        st.session_state["query"] = None
         if not question.strip():
             query_output.warning("Enter a question first.")
         else:

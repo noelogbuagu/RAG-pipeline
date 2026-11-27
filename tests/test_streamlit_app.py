@@ -21,6 +21,93 @@ def render_app():
 
 
 class StreamlitAppTests(unittest.TestCase):
+    def test_event_run_summary_is_resolved_to_authoritative_run_details(self):
+        summary = {"run_id": "run/123", "status": "Completed", "ended_at": None}
+        detail = {"run_id": "run/123", "status": "Running", "ended_at": None}
+        with patch(
+            "streamlit_app.urlopen",
+            side_effect=[
+                io.BytesIO(json.dumps({"data": [summary]}).encode()),
+                io.BytesIO(json.dumps({"data": detail}).encode()),
+            ],
+        ) as http:
+            self.assertEqual(ui.fetch_run("event-123"), detail)
+            self.assertTrue(http.call_args.args[0].endswith("/v1/runs/run%2F123"))
+
+    def test_run_details_return_output_and_reject_unavailable_or_invalid_data(self):
+        summary = {"run_id": "run-123", "status": "Completed"}
+        completed = {"run_id": "run-123", "status": "Completed", "output": {"hits": []}}
+        for response, error in [
+            ({"data": completed}, None),
+            ({"data": {"run_id": "other"}}, ValueError),
+            ({"data": []}, ValueError),
+            (URLError("offline"), RuntimeError),
+        ]:
+            with (
+                self.subTest(response=response),
+                patch(
+                    "streamlit_app.urlopen",
+                    side_effect=[
+                        io.BytesIO(json.dumps({"data": [summary]}).encode()),
+                        response
+                        if isinstance(response, Exception)
+                        else io.BytesIO(json.dumps(response).encode()),
+                    ],
+                ),
+            ):
+                if error:
+                    with self.assertRaises(error):
+                        ui.fetch_run("event")
+                else:
+                    self.assertEqual(ui.fetch_run("event"), completed)
+
+    def test_completed_run_without_output_pauses_with_clear_message(self):
+        with (
+            patch("streamlit_app.send_event", return_value="query-123"),
+            patch("streamlit_app.fetch_run", return_value={"status": "Completed"}),
+        ):
+            app = AppTest.from_function(render_app).run()
+            app.text_input(key="question").set_value("Test question")
+            app.button(key="submit_query").click().run()
+        self.assertEqual(app.session_state["query"]["phase"], "paused")
+        self.assertIn("has no result", app.warning[0].value)
+        self.assertFalse(app.exception)
+
+    def test_advisor_context_and_configured_fictional_label_are_visible(self):
+        with patch.dict(
+            "os.environ", {"RAG_CORPUS_LABEL": "FICTIONAL Example Club v1"}
+        ):
+            app = AppTest.from_function(render_app).run()
+        self.assertEqual(app.title[0].value, "Advisor Answer Desk")
+        self.assertIn("FICTIONAL Example Club v1", [item.value for item in app.text])
+        self.assertTrue(
+            any("Each question stands alone" in item.value for item in app.caption)
+        )
+        self.assertFalse(app.exception)
+
+    def test_new_submission_failure_clears_previous_answer(self):
+        app = AppTest.from_function(render_app)
+        app.session_state["query"] = {
+            "event_id": "previous",
+            "label": "Old question",
+            "phase": "completed",
+            "output": {
+                "answer": "Previous answer",
+                "sources": [],
+                "num_contexts": 0,
+                "hits": [],
+            },
+        }
+        app.run()
+        self.assertIn("Previous answer", [item.value for item in app.text])
+        with patch("streamlit_app.send_event", side_effect=RuntimeError("offline")):
+            app.text_input(key="question").set_value("New question")
+            app.button(key="submit_query").click().run()
+        self.assertIsNone(app.session_state["query"])
+        self.assertNotIn("Previous answer", [item.value for item in app.text])
+        self.assertIn("Could not submit", app.error[0].value)
+        self.assertFalse(app.exception)
+
     def test_polled_legacy_answer_is_displayed_without_inventing_passages(self):
         output = {
             "answer": "An older answer.",
@@ -241,6 +328,14 @@ class StreamlitAppTests(unittest.TestCase):
             )
             self.assertIn("A useful passage", [text.value for text in app.text])
             self.assertIn(output["answer"], [text.value for text in app.text])
+            self.assertTrue(
+                any(
+                    "has not checked or changed an account or approved a refund"
+                    in item.value
+                    and "authorised account check" in item.value
+                    for item in app.caption
+                )
+            )
             app.run()
             send.assert_called_once()
             fetch.assert_called_once_with("query-123")
